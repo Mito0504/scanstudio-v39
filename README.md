@@ -12,6 +12,24 @@ python main.py
 
 Dependencias: `pip install -r requirements.txt`.
 
+## Menú principal
+
+Al abrir, ScanStudio muestra un menú con las funciones: **Escanear**, **Escanear un libro**, **Varias fotos a la
+vez**, **Foto grande por partes**, **Varias páginas a un PDF**, **Editar archivos**, **Importar una carpeta** y
+**Convertir archivos**. El botón **«Inicio»** (Alt+Inicio) de la barra vuelve a él; se puede desactivar con «Mostrar
+este menú al abrir ScanStudio».
+
+## Guardar
+
+- Al guardar se pueden escribir los **datos de archivo** (título, fecha, lugar, personas…): se incrustan en el mismo
+  archivo, sin crear copias. Se puede desactivar la pregunta en el propio diálogo.
+- Guardar otra vez una página **sin cambios** no crea otra copia.
+- Si una página ya guardada se **modifica** (ajustes, recorte, datos), al guardar se pregunta si **sobrescribir el
+  archivo anterior** o **guardar como nuevo**. Al sobrescribir se escribe aparte y se sustituye al final: si algo
+  falla, el anterior queda intacto.
+- **Escaneo incompleto**: lo escaneado se guarda siempre; si se **descarta** continuarlo (o se reanuda y se completa),
+  la parte incompleta sale del lote y su archivo va a la **Papelera de reciclaje**.
+
 ## Funciones
 
 | Área | Qué hace |
@@ -178,6 +196,8 @@ o con ◀ ▶ / «Invertir», y pulse «Terminar y crear PDF» (con OCR si está
 Con «Girar y enderezar automáticamente», tras escanear o recortar la app gira 90/180/270° y corrige la
 inclinación según el texto (detector de orientación de Tesseract). En fotos sin texto la orientación no se puede
 deducir con fiabilidad y se deja como está (el recorte por contorno ya las deja derechas).
+- **Escanear sólo una zona**: en la vista previa ajuste el recuadro detectado o arrastre para marcar una zona
+  (también con «Cama completa» o «Tamaño de papel»): sólo se escanea lo que queda dentro, y tarda menos.
 - Detección automática de bordes / tamaño de papel predefinido: se desactivan antes de cada escaneo.
 - Transferencia: por memoria en franjas (la «nativa» falla con imágenes de 4800 ppp).
 
@@ -187,7 +207,7 @@ deducir con fiabilidad y se deja como está (el recorte por contorno ya las deja
 |---|---|---|
 | **Doble pasada 180°** | Escaneo → Original | Escanea, pide girar la foto, vuelve a escanear y combina alineando con precisión subpíxel. Cancela la textura del papel (seda, perla), los reflejos y el polvo. |
 | **Eliminar rayas** | Ajustes → Limpieza | Detecta trazos finos y largos (rayas, grietas de emulsión) y los rellena con su entorno. 8 y 16 bits. |
-| **Modo libro** | Área «Libro abierto» o perfil «Libro antiguo» | Separa las dos páginas por el lomo, aclara la sombra del lomo y endereza los renglones curvados. El lomo se busca en vertical **u horizontal** (libro colocado de lado) combinando la sombra del pliegue, el cambio de color entre páginas (p. ej. guarda de color junto a página blanca) y el hueco sin texto; admite lomo ligeramente inclinado. Si el lomo apenas se ve, divide por el centro y lo avisa. |
+| **Modo libro** | Área «Libro abierto» o perfil «Libro antiguo» | Conserva los colores (sin filtros por defecto). Busca el contorno del libro sobre la cama (también inclinado) y **el borde de cada página por separado** (las hojas no siempre coinciden con la tapa), y separa las dos páginas por el lomo. «Quitar sombra del lomo» y «Enderezar renglones curvados» quedan como opciones en Ajustes. El lomo se busca en vertical **u horizontal** (libro colocado de lado) combinando la sombra del pliegue, el cambio de color entre páginas (p. ej. guarda de color junto a página blanca) y el hueco sin texto; admite lomo ligeramente inclinado. Si el lomo apenas se ve, divide por el centro y lo avisa. |
 | **Dividir páginas (Ctrl+D)** | Barra → «Dividir páginas» | Muestra la línea de corte sobre el escaneo original (o el archivo importado, también PDF): arrastre los extremos para inclinarla o el centro para moverla, «Girar línea» (vertical ↔ horizontal), «Detectar lomo» de nuevo. Vuelve a recortar desde el original, sin perder calidad; se puede deshacer. |
 | **OCR español antiguo** | Salida → OCR → Idioma | Modelo oficial `spa_old` de Tesseract (ſ larga, ç, ortografía histórica), combinado con español moderno. |
 | **Datos de archivo** | Ajustes → Datos de archivo | Título, fecha, lugar, personas, álbum, autor, derechos y notas. Se incrustan como XMP/EXIF (JPEG, WebP, TIFF y PNG de 8 bits), en las propiedades del PDF y en archivo `.xmp` para TIFF/PNG de 16 bits y JPEG 2000. El Explorador de Windows muestra título, etiquetas y comentarios. Sin página seleccionada, los datos son la plantilla de los próximos escaneos. |

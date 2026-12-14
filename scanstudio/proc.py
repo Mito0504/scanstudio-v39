@@ -43,7 +43,8 @@ def log(text: str):
     global LOG_PATH
     try:
         if LOG_PATH is None:
-            d = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ScanStudio")
+            d = os.environ.get("SCANSTUDIO_LOG_DIR") or \
+                os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ScanStudio")
             os.makedirs(d, exist_ok=True)
             LOG_PATH = os.path.join(d, "registro.txt")
         if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 2_000_000:

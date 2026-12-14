@@ -128,54 +128,122 @@ def scratch_mask_preview(img, level, dpi):
 
 
 # ============================================================ libros ===
-def _content_box(small_bgr):
-    """Caja (x0, y0, x1, y1) normalizada del libro sobre la cama: lo que se distingue del fondo de los bordes.
-    Si no hay un fondo claro alrededor (el libro llena el escaneo), la imagen completa."""
+def _order_quad(pts):
+    """4 puntos -> (TL, TR, BR, BL)."""
+    pts = np.asarray(pts, np.float64).reshape(4, 2)
+    s, d = pts.sum(1), pts[:, 0] - pts[:, 1]
+    return np.array([pts[np.argmin(s)], pts[np.argmax(d)], pts[np.argmax(s)], pts[np.argmin(d)]])
+
+
+FULL_Q = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+
+
+def _paper_mask(small_bgr):
+    """Máscara (uint8 0/1) de lo que NO es la cama del escáner, y qué lados del escaneo son cama
+    (dict top/bottom/left/right -> bool). Fondo = color de los bordes; el papel casi del color del fondo se
+    reconoce por sus bordes y su texto. El polvo, las motas y las rayas finas de la cama se descartan."""
     h, w = small_bgr.shape[:2]
-    lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    b = max(2, int(0.015 * min(h, w)))
-    border = np.concatenate([lab[:b].reshape(-1, 3), lab[-b:].reshape(-1, 3),
-                             lab[:, :b].reshape(-1, 3), lab[:, -b:].reshape(-1, 3)])
-    bg = np.median(border, axis=0)
-    spread = np.median(np.abs(border - bg), axis=0).sum()
+    blur = cv2.GaussianBlur(small_bgr, (0, 0), max(1.0, min(h, w) / 600))
+    lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB).astype(np.float32)
+    b = max(3, int(0.012 * min(h, w)))
+    strips = {"top": lab[:b], "bottom": lab[-b:], "left": lab[:, :b], "right": lab[:, -b:]}
+    # la cama: el color uniforme que comparten al menos dos lados del escaneo (una página que toca un borde
+    # también es uniforme, pero las dos páginas de un libro recortado no son del mismo color que la cama de los
+    # otros lados)
+    med = {k: np.median(v.reshape(-1, 3), axis=0) for k, v in strips.items()}
+    mad = {k: float(np.median(np.abs(v.reshape(-1, 3) - med[k]), axis=0).sum()) for k, v in strips.items()}
+    thr_k = {k: min(25.0, max(10.0, 4.0 * mad[k])) for k in strips}
+    uniform = [k for k, v in strips.items()
+               if float(np.mean(np.abs(v.reshape(-1, 3) - med[k]).sum(1) < thr_k[k])) > 0.75]
+    best = []
+    for k in uniform:
+        grp = [j for j in uniform if np.abs(med[j] - med[k]).sum() < max(thr_k[k], thr_k[j], 14.0)]
+        if len(grp) > len(best):
+            best = grp
+    sides = {k: k in best and len(best) >= 2 for k in strips}
+    if len(best) < 2:
+        return np.ones((h, w), np.uint8), sides
+    bg = np.mean([med[k] for k in best], axis=0)
+    spread = float(np.median([mad[k] for k in best]))
+    thr = max(10.0, 4.0 * spread)
     diff = np.abs(lab - bg).sum(axis=2)
-    # papel casi del color del fondo: cuenta también el texto/bordes (gradiente), unido con un cierre amplio
-    g = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
-    edges = cv2.morphologyEx(g, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 40
-    mask = ((diff > max(8.0, 3 * spread)) | edges).astype(np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    k = max(9, int(0.035 * max(h, w)) | 1)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
+    # bordes finos (el canto del papel): sólo cierran huecos pequeños del contorno; el texto suelto no forma una
+    # mancha (si no, una página blanca sobre cama blanca se recortaría al bloque de texto, sin márgenes)
+    edges = cv2.Canny(gray, 30, 80)
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0
+    mask = ((diff > thr) | edges).astype(np.uint8)
+    # quita motas y rayas finas (más estrechas que ~1.5 % del escaneo)
+    ko = max(3, int(0.015 * min(h, w)) | 1)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((ko, ko), np.uint8))
+    # rellena huecos (páginas blancas como la cama, rodeadas de su borde)
+    ff = np.pad(mask, 1).copy()
+    cv2.floodFill(ff, None, (0, 0), 2)
+    mask = (ff[1:-1, 1:-1] != 2).astype(np.uint8)
+    return mask, sides
+
+
+def _big_components(mask, min_frac):
+    h, w = mask.shape
     n, lbl, stats, _ = cv2.connectedComponentsWithStats(mask)
-    big = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= 0.01 * w * h]
-    if not big:
-        return 0.0, 0.0, 1.0, 1.0
-    x = min(stats[i, cv2.CC_STAT_LEFT] for i in big)
-    y = min(stats[i, cv2.CC_STAT_TOP] for i in big)
-    bw = max(stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH] for i in big) - x
-    bh = max(stats[i, cv2.CC_STAT_TOP] + stats[i, cv2.CC_STAT_HEIGHT] for i in big) - y
-    if bw * bh < 0.25 * w * h or bw * bh > 0.97 * w * h:  # nada claro, o ya ocupa todo
-        return 0.0, 0.0, 1.0, 1.0
-    # sólo se recorta por los lados que de verdad son fondo de la cama (el libro puede llenar el escaneo por uno o
-    # varios lados: entonces ese borde es papel, no fondo, y no se toca)
-    thr = max(8.0, 3 * spread)
+    keep = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= min_frac * w * h]
+    return np.isin(lbl, keep).astype(np.uint8) if keep else np.zeros_like(mask)
 
-    def frac_bg(strip):
-        if strip.size == 0:
-            return 1.0
-        return float(np.mean(np.abs(strip.reshape(-1, 3) - bg).sum(axis=1) < thr))
 
-    def cut(outer, inner):
-        # lado recortable: fuera de la caja hay fondo, y justo dentro el papel se distingue de ese fondo (si el
-        # papel es del mismo color que el «fondo», el libro llena el escaneo y el margen no se toca)
-        return frac_bg(outer) > 0.8 and frac_bg(inner) < 0.5
-    m = 0.004
-    X1, Y1 = x + bw, y + bh
-    x0 = max(0.0, x / w - m) if cut(lab[:, :max(1, x)], lab[y:Y1, x:x + b]) else 0.0
-    x1 = min(1.0, X1 / w + m) if cut(lab[:, min(w - 1, X1):], lab[y:Y1, max(0, X1 - b):X1]) else 1.0
-    y0 = max(0.0, y / h - m) if cut(lab[:max(1, y)], lab[y:y + b, x:X1]) else 0.0
-    y1 = min(1.0, Y1 / h + m) if cut(lab[min(h - 1, Y1):], lab[max(0, Y1 - b):Y1, x:X1]) else 1.0
-    return float(x0), float(y0), float(x1), float(y1)
+def _rect_of(mask, sides=None):
+    """Rectángulo girado (TL, TR, BR, BL, normalizado) que contiene lo marcado. Los lados del escaneo que no son
+    cama (el libro sale por ahí) se incluyen enteros."""
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 50:
+        return None
+    pts = np.column_stack([xs, ys]).astype(np.float32)
+    hull = cv2.convexHull(pts).reshape(-1, 2)
+    extra = []
+    if sides:
+        x0, x1, y0, y1 = hull[:, 0].min(), hull[:, 0].max(), hull[:, 1].min(), hull[:, 1].max()
+        if not sides["top"]:
+            extra += [[x0, 0], [x1, 0]]
+        if not sides["bottom"]:
+            extra += [[x0, h - 1], [x1, h - 1]]
+        if not sides["left"]:
+            extra += [[0, y0], [0, y1]]
+        if not sides["right"]:
+            extra += [[w - 1, y0], [w - 1, y1]]
+    if extra:
+        hull = np.vstack([hull, np.array(extra, np.float32)])
+    box = cv2.boxPoints(cv2.minAreaRect(hull.astype(np.float32)))
+    q = _order_quad(box) / [w - 1, h - 1]
+    return np.clip(q, 0.0, 1.0)
+
+
+def _book_quad(small_bgr):
+    """Contorno del libro abierto (TL, TR, BR, BL normalizado) y la máscara del papel."""
+    mask, sides = _paper_mask(small_bgr)
+    if sum(sides.values()) < 2:  # el libro llena el escaneo
+        return np.array(FULL_Q), None
+    big = _big_components(mask, 0.03)
+    q = _rect_of(big, sides)
+    if q is None:
+        return np.array(FULL_Q), None
+    area = cv2.contourArea(q.astype(np.float32))
+    if area < 0.12 or area > 0.97:  # nada claro, o ya ocupa todo
+        return np.array(FULL_Q), (None if area > 0.97 else None)
+    return q, big
+
+
+def book_outline(img):
+    """Contorno del libro abierto sobre la cama (TL, TR, BR, BL normalizado) o None si llena la imagen / no se ve."""
+    q, _ = _book_quad(_small_bgr(img))
+    if np.allclose(q, FULL_Q):
+        return None
+    return q
+
+
+def _content_box(small_bgr):
+    """Compatibilidad: caja (x0, y0, x1, y1) del contorno del libro."""
+    q, _ = _book_quad(small_bgr)
+    return float(q[:, 0].min()), float(q[:, 1].min()), float(q[:, 0].max()), float(q[:, 1].max())
 
 
 def _gutter_scores(region, axis):
@@ -218,6 +286,22 @@ def _gutter_scores(region, axis):
     vmax = max(12.0, float(valley[win].max())) if win.any() else 12.0
     smax = max(30.0, float(step[win].max())) if win.any() else 30.0
     score = 1.5 * valley / vmax + 1.5 * step / smax + 0.35 * gap - 2.0 * center
+    two_colors = False
+    if smax >= 40.0 and win.any():
+        # ¿las dos páginas son de distinto color? (lejos del pliegue: la sombra del lomo no cuenta)
+        i0 = int(np.flatnonzero(win)[np.argmax(step[win])])
+        a0, a1 = max(0, i0 - int(0.18 * n)), max(1, i0 - int(0.05 * n))
+        b0, b1 = min(n - 1, i0 + int(0.05 * n)), min(n, i0 + int(0.18 * n))
+        if a1 > a0 and b1 > b0:
+            two_colors = float(np.linalg.norm(col[a0:a1].mean(0) - col[b0:b1].mean(0))) >= 30.0
+    if two_colors:
+        # cambio de página muy marcado (p. ej. guarda de color junto a página blanca): manda el borde EXACTO del
+        # salto de color, medido a escala corta; las líneas oscuras de un marco o un renglón no lo desplazan
+        left_n = (cs[idx] - cs[lo_n]) / np.maximum(1, idx - lo_n)[:, None]
+        right_n = (cs[hi_n + 1] - cs[idx + 1]) / np.maximum(1, hi_n - idx)[:, None]
+        step_n = np.linalg.norm(left_n - right_n, axis=1)
+        nmax = max(1e-3, float(step_n[win].max()))
+        score = 2.0 * step_n / nmax + 0.5 * step / smax + 0.15 * valley / vmax - 1.0 * center
     score[~win] = -9
     return score, valley, step, gap
 
@@ -231,15 +315,16 @@ def find_gutter(img: np.ndarray):
     Devuelve dict(axis 'v'|'h', a, b, box, conf) — a y b: posición del lomo (0..1 dentro de la caja) en un extremo
     y en el otro; box: caja del libro normalizada (x0, y0, x1, y1); conf: True si hay indicios claros
     (si no, se propone el centro)."""
-    small, _ = downscale(img, 1000)
-    small = to_uint8(small)
-    if small.ndim == 2:
-        small = cv2.cvtColor(small, cv2.COLOR_GRAY2BGR)
-    elif small.shape[2] == 4:
-        small = np.ascontiguousarray(small[..., :3])
+    small = _small_bgr(img)
     H, W = small.shape[:2]
-    x0, y0, x1, y1 = _content_box(small)
-    reg = small[int(y0 * H):max(int(y0 * H) + 8, int(y1 * H)), int(x0 * W):max(int(x0 * W) + 8, int(x1 * W))]
+    quad, mask = _book_quad(small)
+    # el libro, enderezado y recortado (así el lomo queda recto aunque el libro esté torcido en la cama)
+    qp = quad * [W - 1, H - 1]
+    rw = int(max(8, np.linalg.norm(qp[1] - qp[0]), np.linalg.norm(qp[2] - qp[3])))
+    rh = int(max(8, np.linalg.norm(qp[3] - qp[0]), np.linalg.norm(qp[2] - qp[1])))
+    M = cv2.getPerspectiveTransform(qp.astype(np.float32),
+                                    np.float32([[0, 0], [rw - 1, 0], [rw - 1, rh - 1], [0, rh - 1]]))
+    reg = cv2.warpPerspective(small, M, (rw, rh), flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE)
     rh, rw = reg.shape[:2]
     ratio = max(rw, rh) / max(1, min(rw, rh))
     axes = ["v" if rw >= rh else "h"] if ratio >= 1.15 else ["v", "h"]
@@ -273,7 +358,50 @@ def find_gutter(img: np.ndarray):
         a, b = a0 - (b0 - a0) / 2, b0 + (b0 - a0) / 2
         if abs(a - b) > 0.06:  # demasiado inclinado para ser un lomo: recto
             a = b = pos
-    return {"axis": axis, "a": float(a), "b": float(b), "box": (x0, y0, x1, y1), "conf": bool(conf)}
+    q = [[float(x), float(y)] for x, y in quad]
+    box = (min(p[0] for p in q), min(p[1] for p in q), max(p[0] for p in q), max(p[1] for p in q))
+    return {"axis": axis, "a": float(a), "b": float(b), "box": box, "quad": q, "conf": bool(conf)}
+
+
+def _small_bgr(img, side=1000):
+    small, _ = downscale(img, side)
+    small = to_uint8(small)
+    if small.ndim == 2:
+        small = cv2.cvtColor(small, cv2.COLOR_GRAY2BGR)
+    elif small.shape[2] == 4:
+        small = np.ascontiguousarray(small[..., :3])
+    return small
+
+
+def g_quad(g):
+    """Contorno del libro de g (TL, TR, BR, BL normalizado); los g antiguos sólo tienen «box»."""
+    if g.get("quad"):
+        return np.asarray(g["quad"], np.float64)
+    x0, y0, x1, y1 = g["box"]
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64)
+
+
+def split_ends(g):
+    """Extremos de la línea de corte: a sobre el lado de arriba (lomo vertical) o el izquierdo (horizontal), b
+    sobre el opuesto."""
+    q = g_quad(g)
+    if g["axis"] == "v":
+        return q[0] + g["a"] * (q[1] - q[0]), q[3] + g["b"] * (q[2] - q[3])
+    return q[0] + g["a"] * (q[3] - q[0]), q[1] + g["b"] * (q[2] - q[1])
+
+
+def split_param(g, pt, which="a"):
+    """Posición (0..1) de un punto proyectado sobre el lado de «a», el de «b» o su promedio («line»)."""
+    q = g_quad(g)
+    if g["axis"] == "v":
+        e = {"a": (q[0], q[1]), "b": (q[3], q[2])}
+    else:
+        e = {"a": (q[0], q[3]), "b": (q[1], q[2])}
+    if which == "line":
+        e["line"] = ((e["a"][0] + e["b"][0]) / 2, (e["a"][1] + e["b"][1]) / 2)
+    p0, p1 = e[which]
+    d = p1 - p0
+    return float(np.dot(np.asarray(pt, np.float64) - p0, d) / max(1e-12, np.dot(d, d)))
 
 
 def gutter_in_box(img: np.ndarray, box):
@@ -286,26 +414,50 @@ def gutter_in_box(img: np.ndarray, box):
     gx0, gy0, gx1, gy1 = g["box"]
     bw, bh = (X1 - X0) / w, (Y1 - Y0) / h
     g["box"] = (X0 / w + gx0 * bw, Y0 / h + gy0 * bh, X0 / w + gx1 * bw, Y0 / h + gy1 * bh)
+    g["quad"] = [[X0 / w + x * bw, Y0 / h + y * bh] for x, y in g["quad"]]
     return g
 
 
-def split_quads(g):
-    """Dos cuadriláteros normalizados (TL, TR, BR, BL) a cada lado de la línea del lomo.
-    g: dict de find_gutter (o ajustado a mano): axis, a, b (0..1 dentro de box), box."""
-    x0, y0, x1, y1 = g["box"]
-    a, b = g["a"], g["b"]
-    if g["axis"] == "v":  # a: arriba, b: abajo
-        ta, tb = x0 + a * (x1 - x0), x0 + b * (x1 - x0)
-        return [[[x0, y0], [ta, y0], [tb, y1], [x0, y1]], [[ta, y0], [x1, y0], [x1, y1], [tb, y1]]]
-    la, lb = y0 + a * (y1 - y0), y0 + b * (y1 - y0)  # a: izquierda, b: derecha
-    return [[[x0, y0], [x1, y0], [x1, lb], [x0, la]], [[x0, la], [x1, lb], [x1, y1], [x0, y1]]]
+def split_quads(g, img=None):
+    """Dos cuadriláteros normalizados (TL, TR, BR, BL), uno por página, a cada lado de la línea del lomo.
+    g: dict de find_gutter (o ajustado a mano). Con img, cada página se ajusta a su propio borde (las dos hojas no
+    siempre coinciden con la tapa ni entre sí)."""
+    q = g_quad(g)
+    A, B = split_ends(g)
+    if g["axis"] == "v":  # A arriba, B abajo
+        halves = [np.array([q[0], A, B, q[3]]), np.array([A, q[1], q[2], B])]
+    else:  # A izquierda, B derecha
+        halves = [np.array([q[0], q[1], B, A]), np.array([A, B, q[2], q[3]])]
+    if img is not None and g.get("fit", True):
+        halves = _fit_pages(img, halves)
+    return [[[float(x), float(y)] for x, y in hq] for hq in halves]
+
+
+def _fit_pages(img, halves):
+    """Ajusta cada mitad al papel que contiene (rectángulo girado). Si no se distingue bien, la mitad tal cual."""
+    small = _small_bgr(img)
+    h, w = small.shape[:2]
+    mask, _ = _paper_mask(small)
+    out = []
+    for hq in halves:
+        poly = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(poly, [np.round(np.asarray(hq) * [w - 1, h - 1]).astype(np.int32)], 1)
+        part = mask & poly
+        # sin la tira fina de la otra hoja que pueda quedar junto al lomo (si es más ancha que esta)
+        ko = max(3, int(0.04 * min(h, w)) | 1)
+        part = _big_components(cv2.morphologyEx(part, cv2.MORPH_OPEN, np.ones((ko, ko), np.uint8)), 0.02)
+        r = _rect_of(part)
+        ha = cv2.contourArea((np.asarray(hq) * [w, h]).astype(np.float32))
+        ra = cv2.contourArea((r * [w, h]).astype(np.float32)) if r is not None else 0.0
+        out.append(r if r is not None and 0.55 * ha <= ra <= 1.02 * ha else np.asarray(hq))
+    return out
 
 
 def split_spread_q(img: np.ndarray, g=None):
     """Separa una página doble en dos. Devuelve (páginas, g, quads)."""
     from .processing import extract_quad
     g = g or find_gutter(img)
-    quads = split_quads(g)
+    quads = split_quads(g, img)
     return [extract_quad(img, q, inset_px=0) for q in quads], g, quads
 
 

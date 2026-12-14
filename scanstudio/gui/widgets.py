@@ -275,18 +275,15 @@ class ImageView(QGraphicsView):
         return dict(self._split) if self._split else None
 
     def _split_ends(self, g=None):
-        g = g or self._split
-        x0, y0, x1, y1 = g["box"]
-        if g["axis"] == "v":
-            return (x0 + g["a"] * (x1 - x0), y0), (x0 + g["b"] * (x1 - x0), y1)
-        return (x0, y0 + g["a"] * (y1 - y0)), (x1, y0 + g["b"] * (y1 - y0))
+        from ..restore import split_ends
+        return tuple(tuple(map(float, p)) for p in split_ends(g or self._split))
 
     def _draw_split(self):
         r = self._pix.boundingRect()
         if not self._split or r.width() <= 0:
             return
-        x0, y0, x1, y1 = self._split["box"]
-        disp = [self._to_disp(x, y) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        from ..restore import g_quad
+        disp = [self._to_disp(float(x), float(y)) for x, y in g_quad(self._split)]
         box_pen = QPen(QColor(255, 255, 255, 170), 1, Qt.DashLine)
         box_pen.setCosmetic(True)
         it = self.scene().addPolygon(QPolygonF([QPointF(px * r.width(), py * r.height()) for px, py in disp]),
@@ -333,12 +330,10 @@ class ImageView(QGraphicsView):
                 return "line"
         return None
 
-    def _split_param(self, bed_pt, g):
-        """Posición (0..1 dentro de la caja) a lo largo del eje que corresponde a un punto de la imagen."""
-        x0, y0, x1, y1 = g["box"]
-        if g["axis"] == "v":
-            return float((bed_pt[0] - x0) / max(1e-9, x1 - x0))
-        return float((bed_pt[1] - y0) / max(1e-9, y1 - y0))
+    def _split_param(self, bed_pt, g, which="line"):
+        """Posición (0..1 a lo largo del contorno del libro) que corresponde a un punto de la imagen."""
+        from ..restore import split_param
+        return split_param(g, bed_pt, which)
 
     def _hit_quad(self, scene_pt):
         """Qué se ha pulsado: asa de esquina, de lado o interior de un recuadro (en coordenadas de la vista)."""
@@ -424,7 +419,7 @@ class ImageView(QGraphicsView):
                 d = self._split_param(p, orig) - self._split_param(start, orig)
                 g["a"], g["b"] = orig["a"] + d, orig["b"] + d
             else:
-                g[kind] = self._split_param(p, orig)
+                g[kind] = self._split_param(p, orig, kind)
             g["a"], g["b"] = (min(0.98, max(0.02, g[k])) for k in ("a", "b"))
             self._split = g
             self._draw_overlays()

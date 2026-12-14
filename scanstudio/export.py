@@ -301,17 +301,22 @@ def save_by_type(dest_dir: str, basename: str, img, dpi, formats, quality=92, oc
 
 def save_multi(folder: str, pattern: str, img: np.ndarray, dpi: int, formats, quality: int = 92,
                ocr: dict | None = None, progress=None, meta: dict | None = None, problems: list | None = None,
-               basename: str | None = None) -> list:
+               basename: str | None = None, overwrite_base: str | None = None) -> list:
     """Guarda la misma imagen en varios formatos con un nombre base común. Devuelve las rutas.
     Si un formato falla (p. ej. falta memoria con imágenes enormes) se siguen guardando los demás; los fallos
     se anotan en `problems`. Sólo se lanza error si no se pudo guardar ninguno."""
     # el TIFF primero: con imágenes enormes es el único que se escribe sin copiar la imagen en memoria
     order = sorted(formats, key=lambda f: 0 if f == "tiff" else 1)
     exts = [FORMATS[f] for f in order]
-    base = unique_base(folder, basename, exts) if basename else next_basename(folder, pattern, exts)
+    if overwrite_base:  # sustituye el archivo guardado antes (mismo nombre): sin copias
+        base = overwrite_base
+    else:
+        base = unique_base(folder, basename, exts) if basename else next_basename(folder, pattern, exts)
     paths, errors = [], []
     for f in order:
-        path = base + FORMATS[f]
+        final = base + FORMATS[f]
+        # al sobrescribir se escribe aparte y se sustituye al final: si algo falla, el anterior queda intacto
+        path = base + ".scanstudio-nuevo" + FORMATS[f] if overwrite_base else final
         try:
             if f == "pdf" and ocr and is_huge(img):
                 save_image(path, img, dpi, f, quality, meta=meta)
@@ -329,6 +334,12 @@ def save_multi(folder: str, pattern: str, img: np.ndarray, dpi: int, formats, qu
                     errors.append(f"PDF: guardado sin capa de texto (OCR: {why})")
             else:
                 save_image(path, img, dpi, f, quality, meta=meta)
+            if path != final:
+                os.replace(path, final)
+                side = os.path.splitext(path)[0] + ".xmp"  # datos aparte (TIFF/PNG de 16 bits, JPEG 2000)
+                if os.path.exists(side):
+                    os.replace(side, os.path.splitext(final)[0] + ".xmp")
+                path = final
             paths.append(path)
         except Exception as e:  # noqa: BLE001  (un formato que falla no impide guardar los demás)
             from .proc import Cancelled, log

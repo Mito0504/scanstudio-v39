@@ -55,7 +55,8 @@ def build():
            "--add-data", f"{os.path.join(ROOT, 'scanstudio', 'models')}{sep}scanstudio/models",
            "--hidden-import", "twain", "--hidden-import", "win32timezone",
            "--hidden-import", "scanstudio.epson_worker", "--hidden-import", "scanstudio.epson_color",
-           "--hidden-import", "win32com.client", "--hidden-import", "scanstudio.importer", "--hidden-import", "scanstudio.processed",
+           "--hidden-import", "win32com.client", "--hidden-import", "win32com.shell",
+           "--hidden-import", "scanstudio.gui.home", "--hidden-import", "scanstudio.gui.save_dialog", "--hidden-import", "scanstudio.importer", "--hidden-import", "scanstudio.processed",
            "--hidden-import", "scanstudio.tempclean", "--hidden-import", "scanstudio.gui.dialogs",
            # JPEG XL (imagecodecs carga sus códecs de forma diferida)
            "--collect-all", "imagecodecs",

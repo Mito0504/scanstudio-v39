@@ -690,6 +690,7 @@ def orient_any(img, hint=0, info=None):
         deg, why = int(hint) % 360, "como en la vista previa"
     if info is not None:
         info["rot"] = int(deg)
+        info["why"] = why
     return (rotate90_big(img, deg), f"girada {deg}° ({why})") if deg else (img, "")
 
 
@@ -762,6 +763,7 @@ def straighten_and_orient(img, deskew="auto", orient=True, hint=0, info=None):
         notes.append(f"girada {deg}°" + (" (como en la vista previa)" if why == "vista previa" else ""))
     if info is not None:
         info["rot"] = int(deg) if orient else 0
+        info["why"] = why if orient else ""
     if (deskew is True or (deskew == "auto" and has_text)) and img.nbytes < SAFE_CV_BYTES:
         ang = deskew_angle(img)
         if abs(ang) >= 0.2:

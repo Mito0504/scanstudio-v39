@@ -103,10 +103,11 @@ PRESETS = [
            {"restore_color": True, "denoise": 25, "sharpen": 50},
            description="Recupera colores desvanecidos. Para quitar polvo, rayas y grietas SIN retocar la imagen "
                        "active «Quitar polvo y rayas con doble pasada»."),
-    Preset("Libro antiguo (páginas dobles)", 400, "gray", 8, "book", "pdf",
-           {"gutter": True, "dewarp": True, "deskew": True, "sharpen": 40},
-           description="Libro abierto boca abajo: separa las dos páginas, aclara la sombra del lomo y endereza los "
-                       "renglones curvados. Quite la tapa y presione el lomo con suavidad."),
+    Preset("Libro antiguo (páginas dobles)", 400, "color", 8, "book", "pdf",
+           {},
+           description="Libro abierto boca abajo: separa las dos páginas y recorta cada una a su borde. Conserva los "
+                       "colores tal cual (sin filtros). Si hace falta, active en Ajustes «Quitar sombra del lomo» o "
+                       "«Enderezar renglones curvados». Quite la tapa y presione el lomo con suavidad."),
     Preset("Varias fotos a la vez (separar)", 600, "color", 8, "multi", "jpg",
            {"auto_levels": True, "sharpen": 40},
            description="Coloque varias fotos separadas ≥ 5 mm: se detectan, enderezan y guardan por separado."),

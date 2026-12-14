@@ -11,10 +11,10 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QFileSystemWatcher, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDockWidget, QFileDialog,
                                QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-                               QSizePolicy, QSpinBox, QTabWidget, QToolBar, QVBoxLayout, QWidget)
+                               QSizePolicy, QSpinBox, QStackedWidget, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__, export, processing, v39
 from ..imgio import downscale, imread
@@ -135,24 +135,10 @@ def finish_scan(img, mode, warn="", progress=None, orient=True, hint=0, quads=No
     más giro 90/180/270° y enderezado automáticos. Devuelve (imágenes, aviso)."""
     imgs, warn, used = _crop_scan(img, mode, warn, progress, quads)
     out, notes, rots = Crops(), [], []
-    for k, im in enumerate(imgs):
-        info = {"rot": 0}
-        if not orient:
-            out.append(im)
-        elif im.shape[0] * im.shape[1] > processing.HUGE_PIXELS:  # enorme: se gira por bloques desde el disco
-            if progress:
-                progress(f"Orientando {k + 1}/{len(imgs)} (imagen muy grande)…")
-            im2, note = processing.orient_any(im, hint, info=info)
-            out.append(im2)
-            if note:
-                notes.append(f"{k + 1}: {note}" if len(imgs) > 1 else note)
-        else:
-            if progress:
-                progress(f"Orientando y enderezando {k + 1}/{len(imgs)}…")
-            im2, note = processing.straighten_and_orient(im, deskew="auto", orient=True, hint=hint, info=info)
-            out.append(im2)
-            if note:
-                notes.append(f"{k + 1}: {note}" if len(imgs) > 1 else note)
+    for k, (im2, note, info) in enumerate(_orient_pages(imgs, orient, hint, progress, book=(mode == "book"))):
+        out.append(im2)
+        if note:
+            notes.append(f"{k + 1}: {note}" if len(imgs) > 1 else note)
         rots.append((info.get("rot", 0), info.get("skew", 0.0)))
     if notes:
         warn = (warn + " Automático: " + "; ".join(notes) + ".").strip()
@@ -169,6 +155,47 @@ def finish_scan(img, mode, warn="", progress=None, orient=True, hint=0, quads=No
 FULL_QUAD = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
 
 
+def _orient_one(im, hint=0, progress=None, label=""):
+    """Giro 90/180/270° y enderezado automáticos de una imagen. Devuelve (imagen, nota, info)."""
+    info = {"rot": 0}
+    if im.shape[0] * im.shape[1] > processing.HUGE_PIXELS:  # enorme: se gira por bloques desde el disco
+        if progress:
+            progress(f"Orientando {label} (imagen muy grande)…")
+        im2, note = processing.orient_any(im, hint, info=info)
+    else:
+        if progress:
+            progress(f"Orientando y enderezando {label}…")
+        im2, note = processing.straighten_and_orient(im, deskew="auto", orient=True, hint=hint, info=info)
+    return im2, note, info
+
+
+def _orient_pages(imgs, orient=True, hint=0, progress=None, book=False):
+    """Orienta cada imagen. En un libro las dos páginas van giradas igual: si en una no se reconoce el texto
+    (p. ej. una dedicatoria a mano) se usa el giro de la otra."""
+    if not orient:
+        return [(im, "", {"rot": 0}) for im in imgs]
+    n = len(imgs)
+    res = [_orient_one(im, hint, progress, f"{k + 1}/{n}") for k, im in enumerate(imgs)]
+    if book and n == 2:
+        sure = lambda r: r[2].get("why") not in (None, "", "vista previa", "como en la vista previa")  # noqa: E731
+        if sure(res[0]) != sure(res[1]):
+            good = res[0] if sure(res[0]) else res[1]
+            rot = good[2].get("rot", 0)
+            k = 1 if good is res[0] else 0
+            if res[k][2].get("rot", 0) != rot:
+                im = imgs[k]
+                if im.shape[0] * im.shape[1] > processing.HUGE_PIXELS:
+                    im2, info = (processing.rotate90_big(im, rot) if rot else im), {"rot": rot}
+                else:
+                    info = {"rot": rot}
+                    im2 = processing.rotate90(im, rot) if rot else im
+                    im2 = processing.straighten_and_orient(im2, deskew="auto", orient=False, info=info)[0]
+                    info["rot"] = rot
+                info["why"] = "como la otra página"
+                res[k] = (im2, f"girada {rot}° (como la otra página del libro)" if rot else "", info)
+    return res
+
+
 class Crops(list):
     """Lista de imágenes resultado de un escaneo; .origins[k] = de dónde salió cada una (para poder editar
     después el recorte): {"src": imagen escaneada, "quad": recuadro normalizado en src, "rot": giro 90°}."""
@@ -181,15 +208,13 @@ def split_book_job(src, g, orient=True, file=None, fpage=0, progress=None):
     from ..restore import split_quads
     out, sid = Crops(), uuid.uuid4().hex
     out.origins = []
-    for k, q in enumerate(split_quads(g)):
+    quads = split_quads(g, src)  # cada página, ajustada a su propio borde
+    crops = []
+    for k, q in enumerate(quads):
         if progress:
             progress(f"Página {k + 1}/2…")
-        im, info = processing.extract_quad(src, q, inset_px=0), {"rot": 0}
-        if orient:
-            if im.shape[0] * im.shape[1] > processing.HUGE_PIXELS:
-                im = processing.orient_any(im, 0, info=info)[0]
-            else:
-                im = processing.straighten_and_orient(im, deskew="auto", orient=True, info=info)[0]
+        crops.append(processing.extract_quad(src, q, inset_px=0))
+    for k, (q, (im, _note, info)) in enumerate(zip(quads, _orient_pages(crops, orient, 0, progress, book=True))):
         out.append(im)
         o = {"quad": [list(map(float, pt)) for pt in q], "rot": info.get("rot", 0), "skew": info.get("skew", 0.0),
              "spread": {"id": sid, "g": dict(g), "part": k}}
@@ -277,7 +302,11 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
             progress(f"Guardando página {k + 1} de {n} en {', '.join(f.upper() for f in formats)}…",
                      (k + 0.5) / max(1, n))
         o = dict(ocr, deskew=not adj.get("deskew")) if ocr and "pdf" in formats else None
-        if dest:
+        if dest and dest.get("overwrite"):  # encima del archivo anterior (la página se modificó tras guardarla)
+            base = dest["overwrite"]
+            result.append(export.save_multi(os.path.dirname(base), pattern, out, dpi, formats, quality, o, progress,
+                                            meta=meta, problems=problems, overwrite_base=base))
+        elif dest:
             result.append(export.save_by_type(dest["dir"], dest["base"], out, dpi, formats, quality, o, progress,
                                               meta=meta, problems=problems))
         else:
@@ -484,7 +513,16 @@ class MainWindow(QMainWindow):
         cl.addWidget(self.series_bar)
         cl.addWidget(self.banner)
         cl.addWidget(self.view, 1)
-        self.setCentralWidget(central)
+        # menú principal (elegir función) y espacio de trabajo, en la misma zona central
+        from .home import HomePanel
+        self.home = HomePanel()
+        self.home.chosen.connect(self._home_choice)
+        self.home.workspace.connect(self._show_workspace)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.home)
+        self.stack.addWidget(central)
+        self.stack.setCurrentIndex(1)
+        self.setCentralWidget(self.stack)
         self._suggest_ctx = None      # ("preview", quads) | ("page", Page)
         self._preview_dismissed = False
         self._preview_all_quads = []
@@ -522,6 +560,11 @@ class MainWindow(QMainWindow):
         self._apply_preset(self.preset_cb.currentIndex())
         self._update_lock_ui()
         self.tasks.run(ocr_info_job, on_done=self._ocr_info)
+        show_home = self.settings.value("inicio/mostrar", True, type=bool)
+        self.home.show_chk.setChecked(show_home)
+        self.home.show_chk.toggled.connect(lambda on: self.settings.setValue("inicio/mostrar", bool(on)))
+        if show_home and not os.environ.get("SCANSTUDIO_NO_HOME"):
+            self._show_home()
 
     # ---------------------------------------------------------------- tema
     def _apply_theme(self):
@@ -529,6 +572,8 @@ class MainWindow(QMainWindow):
         self.t = theme.apply(QApplication.instance(), mode)
         self.view.set_canvas(self.t["canvas"], self.t["secondary"])
         self._refresh_icons()
+        if hasattr(self, "home"):
+            self.home.apply_theme(self.t)
 
     def _refresh_icons(self):
         c = self.t["text"]
@@ -773,6 +818,7 @@ class MainWindow(QMainWindow):
         tabs.setObjectName("Sidebar")
         tabs.setMinimumWidth(350)
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+        self.left_dock = dock
 
         self.preset_cb.currentIndexChanged.connect(self._apply_preset)
         for cb in (self.area_cb, self.paper_cb, self.dpi_cb, self.color_cb, self.depth_cb):
@@ -810,6 +856,7 @@ class MainWindow(QMainWindow):
         dock.setFeatures(QDockWidget.NoDockWidgetFeatures)
         holder.setMinimumWidth(330)
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        self.right_dock = dock
 
     def _build_batch(self):
         w = QWidget()
@@ -910,10 +957,14 @@ class MainWindow(QMainWindow):
             a.setToolTip(f"{tip or text}  ({key})" if key else (tip or text))
             a.triggered.connect(slot)
             tb.addAction(a)
+            self.addAction(a)  # los atajos funcionan también desde el menú principal
             if icon:
                 self._icon_actions.append((a, icon))
             return a
 
+        self.a_home = act("Inicio", "Alt+Home", self._show_home, "fit",
+                          "Menú principal: elegir qué hacer (escanear, libro, convertir, editar…)")
+        tb.addSeparator()
         self.a_preview = act("Vista previa", "F5", self._preview, "preview")
         self.a_scan = act("Escanear", "F6", self._scan, "scan")
         tb.widgetForAction(self.a_scan).setObjectName("primary")
@@ -1128,6 +1179,10 @@ class MainWindow(QMainWindow):
         st = s.value("dock_state")
         if st:
             self.restoreState(st)  # tamaño de los paneles (Lote, Ajustes, Configuración)
+            # un estado guardado desde el menú principal no deja los paneles ocultos en el espacio de trabajo
+            for d in (self.left_dock, self.right_dock, self.batch_dock):
+                d.show()
+            self._tb.show()
         else:
             self.resizeDocks([self.batch_dock], [190], Qt.Vertical)
 
@@ -1155,7 +1210,8 @@ class MainWindow(QMainWindow):
         s.setValue("color_ref", json.dumps({"params": self.color_ref, "label": self.color_ref_label})
                    if self.color_ref is not None else "")
         s.setValue("geometry", self.saveGeometry())
-        s.setValue("dock_state", self.saveState())
+        if not self._in_home():  # en el menú principal los paneles están ocultos: se conserva el último estado
+            s.setValue("dock_state", self.saveState())
 
     def closeEvent(self, e):
         if self.saves_pending:
@@ -1618,6 +1674,11 @@ class MainWindow(QMainWindow):
         """Área a escanear en mm (x, y, w, h) o None para la cama completa."""
         mode = self.area_cb.currentData()
         bw, bh = self._bed_mm()
+        sel = self.view.selection() if self.current is None else getattr(self, "_last_sel", None)
+        if mode in ("bed", "paper") and sel and sel[2] * sel[3] > 0.0005:
+            # zona marcada en la vista previa: sólo se escanea esa parte (más rápido)
+            x, y, w, h = sel
+            return (x * bw, y * bh, w * bw, h * bh)
         if mode == "paper":
             w, h = v39.PAPER_SIZES[self.paper_cb.currentText()]
             return (0.0, 0.0, min(w, bw), min(h, bh))
@@ -1746,10 +1807,12 @@ class MainWindow(QMainWindow):
         img, rot, why = res if isinstance(res, tuple) else (res, 0, "")
         self._preview_rot = rot
         self._set_busy(False, "Vista previa lista" + (f" (girada {rot}° para verla derecha: {why})" if rot else "")
-                       + ". Arrastre sobre la imagen para seleccionar un área.")
+                       + ". Ajuste el recuadro (o arrastre para marcar una zona): sólo se escanea lo que está "
+                         "dentro, y tarda menos.")
         self.preview_img = img
         self._preview_time = _dt.datetime.now()
         self._preview_dismissed = False
+        self._manual_quads = False  # vista previa nueva: recuadros detectados de nuevo
         self._preview_all_quads = processing.find_photos(img)
         self._show_preview()
         self._area_changed()
@@ -1783,6 +1846,12 @@ class MainWindow(QMainWindow):
         if self.preview_img is not None and mode in ("auto", "multi", "book"):
             # con varias imágenes se recortan TODAS (también en «Detectar fotografía»)
             quads = list(self._preview_all_quads)
+            if mode == "book" and not getattr(self, "_manual_quads", False):
+                # libro: un solo recuadro con el contorno del libro abierto (las páginas se separan al escanear)
+                from ..restore import book_outline
+                q = book_outline(self.preview_img)
+                quads = [q] if q is not None else []  # el libro llena la cama: se escanea entera
+                self._preview_all_quads = list(quads)
             self.preview_quads = quads
             self._status(f"{len(quads)} imagen(es) detectada(s) en la vista previa: se recortarán al escanear.")
         if self.current is None:
@@ -2314,7 +2383,8 @@ class MainWindow(QMainWindow):
         box.setIcon(QMessageBox.Warning)
         box.setText("El escaneo se detuvo, pero se guardó lo que se alcanzó a escanear.\n\n"
                     f"{b.resume_info()}\n\nPuede continuarlo justo donde quedó: sólo se escanea lo que falta y se "
-                    "une automáticamente. No mueva el original ni abra la tapa.")
+                    "une automáticamente. No mueva el original ni abra la tapa.\n\n"
+                    "«Descartar» quita la parte incompleta del lote y envía su archivo a la Papelera.")
         now = box.addButton("Reanudar ahora", QMessageBox.AcceptRole)
         box.addButton("Más tarde (F9)", QMessageBox.RejectRole)
         discard = box.addButton("Descartar", QMessageBox.DestructiveRole)
@@ -2327,18 +2397,75 @@ class MainWindow(QMainWindow):
         return True
 
     def _discard_resume(self, ask=True):
-        """Descarta el escaneo pendiente de reanudar (la parte ya escaneada sigue en el lote)."""
+        """Descarta el escaneo pendiente de reanudar: la parte incompleta sale del lote y su archivo (lo parcial se
+        guarda siempre) va a la Papelera; el temporal se borra."""
         b = self.backend()
         if b is None or not getattr(b, "can_resume", lambda: False)():
             return
-        if ask and QMessageBox.question(
-                self, APP_NAME, "¿Descartar el escaneo pendiente? Ya no se podrá continuar donde quedó "
-                                "(lo escaneado hasta ahora sigue en el lote).") != QMessageBox.Yes:
-            return
+        pages = [p for p in (self._resume_ctx or {}).get("pages", []) if self._item_for(p) is not None]
+        files = sorted({x for p in pages for x in (getattr(p, "saved_paths", None) or [])})
+        if ask:
+            what = ("\n\nSe quitará del lote la parte ya escaneada"
+                    + (" y se enviará a la Papelera:\n" + "\n".join(files[:6]) if files else "") + "."
+                    if pages else "")
+            if QMessageBox.question(self, APP_NAME, "¿Descartar el escaneo pendiente? Ya no se podrá continuar "
+                                    "donde quedó." + what) != QMessageBox.Yes:
+                return
         b._clear_resume()
         self._resume_ctx = None
+        n = self._drop_partial(pages)
         self._update_resume_action()
-        self._status("Escaneo pendiente descartado.")
+        self._status("Escaneo pendiente descartado" + (f"; {n} archivo(s) incompleto(s) enviados a la Papelera."
+                                                       if n else "."))
+
+    def _drop_partial(self, pages):
+        """Quita del lote las páginas de un escaneo incompleto y envía a la Papelera los archivos que se guardaron
+        de ellas (si aún se están guardando, en cuanto terminen). Devuelve cuántos archivos se enviaron."""
+        n = 0
+        for p in pages:
+            p.discarded = True
+            n += self._trash(getattr(p, "saved_paths", None) or [])
+            it = self._item_for(p)
+            if it is not None:
+                self.batch.takeItem(self.batch.row(it))
+            if self.series is not None and p in self.series:
+                self.series.remove(p)
+            if self.current is p:
+                self.current = None
+            if self._suggest_ctx and self._suggest_ctx[1] is p:
+                self._hide_suggestion()
+            from .. import tempclean
+            self._to_release = frozenset(self._to_release) | set(tempclean.array_files(p.raw))
+        # deshacer no debe devolver (ni retener en disco) lo descartado
+        for stack in (self._undo, self._redo):
+            for snap in stack:
+                snap["pages"] = [x for x in snap["pages"] if x[0] not in pages]
+                if snap.get("current") in pages:
+                    snap["current"] = None
+        if self.batch.count() == 0:
+            self._show_preview()
+        QTimer.singleShot(300, self._sweep_temps)
+        return n
+
+    def _trash(self, paths):
+        """Envía archivos a la Papelera de reciclaje (se pueden recuperar). Devuelve cuántos."""
+        paths = [x for x in paths if x and os.path.isfile(x)]
+        if not paths:
+            return 0
+        from ..proc import log
+        try:
+            from win32com.shell import shell, shellcon
+            flags = shellcon.FOF_ALLOWUNDO | shellcon.FOF_NOCONFIRMATION | shellcon.FOF_SILENT | \
+                shellcon.FOF_NOERRORUI
+            res = shell.SHFileOperation((0, shellcon.FO_DELETE, "\0".join(os.path.abspath(x) for x in paths),
+                                         None, flags, None, None))
+            ok = res[0] == 0
+        except Exception as e:  # noqa: BLE001
+            log(f"No se pudo enviar a la Papelera: {e!r}")
+            ok = False
+        if ok:
+            log("Enviado a la Papelera (escaneo incompleto descartado): " + " | ".join(paths))
+        return len(paths) if ok else 0
 
     def _resume_scan(self):
         b = self.backend()
@@ -2362,12 +2489,8 @@ class MainWindow(QMainWindow):
 
     def _resume_done(self, res):
         ctx = self._resume_ctx or {}
-        for p in ctx.get("pages", []):  # las páginas incompletas se sustituyen por la imagen unida
-            it = self._item_for(p)
-            if it is not None:
-                self.batch.takeItem(self.batch.row(it))
-            if self.series is not None and p in self.series:
-                self.series.remove(p)
+        # las páginas incompletas (y sus archivos guardados, a la Papelera) se sustituyen por la imagen unida
+        self._drop_partial([p for p in ctx.get("pages", []) if self._item_for(p) is not None])
         self._scan_ctx = ctx.get("ctx") or getattr(self, "_scan_ctx", None) or \
             (self.dpi_cb.currentData() or 300, self.color_cb.currentData(), self.adjust.get())
         self._scan_single = (ctx.get("mode"), True)
@@ -3082,7 +3205,61 @@ class MainWindow(QMainWindow):
     def _pages(self):
         return [self.batch.item(i).data(Qt.UserRole) for i in range(self.batch.count())]
 
+    # ---------------------------------------------------------------- menú principal
+    def _in_home(self):
+        return self.stack.currentWidget() is self.home
+
+    def _show_home(self):
+        if self._crop_edit:
+            self._cancel_crop_edit()
+        if getattr(self, "_split_edit", None):
+            self._cancel_split_book()
+        for d in (self.left_dock, self.right_dock, self.batch_dock):
+            d.hide()
+        self._tb.hide()
+        self.home.apply_theme(self.t)
+        self.stack.setCurrentWidget(self.home)
+        n = self.batch.count()
+        self.home.ws_btn.setText(f"Volver al lote ({n} página{'s' if n != 1 else ''})" if n else
+                                 "Ir al espacio de trabajo")
+
+    def _show_workspace(self):
+        if not self._in_home():
+            return
+        self.stack.setCurrentIndex(1)
+        self._tb.show()
+        for d in (self.left_dock, self.right_dock, self.batch_dock):
+            d.show()
+
+    def _preset_by_area(self, area):
+        return next((i for i, p in enumerate(v39.PRESETS) if p.area == area), -1)
+
+    def _home_choice(self, key):
+        if key == "convert":  # ventana propia: el menú sigue debajo
+            self._convert_files()
+            return
+        self._show_workspace()
+        if key in ("scan", "book", "multi"):
+            cur = v39.PRESETS[self.preset_cb.currentIndex()].area if self.preset_cb.currentIndex() >= 0 else ""
+            idx = (self._preset_by_area(key) if key != "scan" else
+                   (self.preset_cb.currentIndex() if cur not in ("book", "multi") else self._preset_by_area("auto")))
+            if idx >= 0:
+                self.preset_cb.setCurrentIndex(idx)
+            what = {"scan": "el documento o la foto", "book": "el libro abierto, boca abajo",
+                    "multi": "las fotos (separadas ≥ 5 mm)"}[key]
+            self._status(f"Coloque {what} sobre el cristal y pulse «Vista previa» (F5) para ajustar el recorte; "
+                         "luego «Escanear» (F6).")
+        elif key == "stitch":
+            self._stitch_wizard()
+        elif key == "series":
+            self._series_start()
+        elif key == "edit":
+            self._open_images()
+        elif key == "import":
+            self._import_folder()
+
     def _add_page(self, page):
+        self._show_workspace()
         it = QListWidgetItem(page.name)
         it.setData(Qt.UserRole, page)
         it.setToolTip(page.size_text())
@@ -3258,9 +3435,27 @@ class MainWindow(QMainWindow):
         if d:
             self.folder_edit.setText(d)
 
-    def _items(self, pages):
-        return [(p.raw, p.adj, p.color, p.dpi, p.color_ref, dict(p.meta))
-                + ((p.block_dest,) if getattr(p, "block_dest", None) else ()) for p in pages]
+    def _items(self, pages, overwrite=()):
+        """overwrite: páginas que se guardan ENCIMA de su archivo anterior (mismo nombre)."""
+        out = []
+        for p in pages:
+            it = (p.raw, p.adj, p.color, p.dpi, p.color_ref, dict(p.meta))
+            if getattr(p, "block_dest", None):
+                it += (p.block_dest,)
+            elif p in overwrite and p.saved_path:
+                it += ({"overwrite": os.path.splitext(p.saved_path)[0]},)
+            out.append(it)
+        return out
+
+    @staticmethod
+    def _page_sig(p):
+        """Huella de lo que se guarda de una página: si cambia después de guardar, la página está modificada."""
+        import json
+        return (id(p.raw), tuple(p.raw.shape), json.dumps(p.adj, sort_keys=True, default=str),
+                json.dumps(p.meta, sort_keys=True, default=str), p.color, id(p.color_ref))
+
+    def _modified_since_save(self, p):
+        return bool(p.saved_path) and getattr(p, "saved_sig", None) != self._page_sig(p)
 
     def _save_selected(self):
         items = self.batch.selectedItems() or ([self.batch.currentItem()] if self.batch.currentItem() else [])
@@ -3283,10 +3478,48 @@ class MainWindow(QMainWindow):
         if not formats:
             QMessageBox.information(self, APP_NAME, "Marque al menos un formato en Salida → Formatos.")
             return
+        # ya guardadas y sin cambios: no se vuelven a guardar (no se duplican)
+        plain = [p for p in pages if not getattr(p, "block_dest", None)]
+        same = [p for p in plain if p.saved_path and getattr(p, "save_complete", True)
+                and not self._modified_since_save(p) and getattr(p, "saved_sig", None) is not None]
+        pages = [p for p in pages if p not in same]
+        if not pages:
+            self._status("Ya está guardado y no tiene cambios: no se crea otra copia.")
+            if not silent:
+                QMessageBox.information(self, APP_NAME, "Ya está guardado y no tiene cambios desde entonces "
+                                        "(no se crea otra copia):\n\n" + "\n".join(p.saved_path for p in same[:6]))
+            if after:
+                QTimer.singleShot(0, after)
+            return
+        changed = [p for p in pages if not getattr(p, "block_dest", None) and self._modified_since_save(p)]
+        overwrite = set()
+        if not silent:
+            ask_meta = self.settings.value("guardar/pedir_datos", True, type=bool)
+            if ask_meta or changed:
+                from .save_dialog import SaveDialog
+                first = pages[0].meta if pages else {}
+                dlg = SaveDialog(self, len(pages), folder, formats, first, [p.saved_path for p in changed], ask_meta)
+                if dlg.exec() != QDialog.Accepted:
+                    self._status("Guardado cancelado.")
+                    return
+                self.settings.setValue("guardar/pedir_datos", dlg.ask_chk.isChecked())
+                if ask_meta:
+                    new = dlg.meta()
+                    edited = {k: v for k, v in new.items() if v != first.get(k, "")}
+                    for p in pages:
+                        for k, v in edited.items():
+                            if v:
+                                p.meta[k] = v
+                            else:
+                                p.meta.pop(k, None)
+                    if self.current in pages:
+                        self.meta_panel.set(self.current.meta)
+                if dlg.overwrite_chosen():
+                    overwrite = set(changed)
         for p in pages:  # qué debe existir al terminar (para saber si se guardó TODO)
             p.want_exts = [export.FORMATS[f] for f in formats]
         n = len(pages)
-        self._bg_save(save_job, self._items(pages), folder, self.pattern_edit.text(), formats,
+        self._bg_save(save_job, self._items(pages, overwrite), folder, self.pattern_edit.text(), formats,
                       self.quality_sp.value(), False, self._ocr_opts() if "pdf" in formats else None,
                       label=f"{n} página{'s' if n != 1 else ''}",
                       on_done=lambda paths: (self._saved(paths, pages, silent, after=after) if after
@@ -3453,6 +3686,9 @@ class MainWindow(QMainWindow):
         for k, p in enumerate(pages):
             p.saved_path = paths[k][0]
             p.saved_paths = paths[k]
+            p.saved_sig = self._page_sig(p)
+            if getattr(p, "discarded", False):  # se descartó mientras se guardaba
+                self._trash(paths[k])
             # completo = TODOS los formatos pedidos existen; si no, no cuenta como procesado (ni se mueve)
             p.save_complete = all(any(x.lower().endswith(e) for x in paths[k])
                                   for e in getattr(p, "want_exts", []))
