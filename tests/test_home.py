@@ -45,7 +45,7 @@ def main():
     pump(app)
     check(w._in_home() and not w.left_dock.isVisible() and not w._tb.isVisible(),
           "al abrir se muestra el menú principal (sin paneles ni barra)")
-    check(len(w.home.tiles) == 8, f"{len(w.home.tiles)} funciones en el menú")
+    check(len(w.home.tiles) == 9 and "compress" in w.home.tiles, f"{len(w.home.tiles)} funciones en el menú")
     w.grab().save(os.path.join(out, "home.png"))
     w.home.tiles["book"].click()
     pump(app)

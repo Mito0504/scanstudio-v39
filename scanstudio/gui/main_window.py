@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QSizePolicy, QSpinBox, QStackedWidget, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__, export, processing, v39
-from ..imgio import downscale, imread
+from ..imgio import downscale, imread, to_uint8
 from ..scanner import ScanRequest, discover
 from . import theme
 from .stitch_wizard import StitchWizard, _read_dpi
@@ -265,9 +265,46 @@ def process_job(img, adj, color, dpi, gen, color_ref=None, geometric=True, progr
     return gen, processing.process(img, adj, color, dpi, geometric=geometric, color_ref=color_ref)
 
 
-def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress=None, doc_meta=None):
+OWN = "propio:"  # dato de los perfiles propios en la lista «Perfil»
+PRODUCTION_SIZES = [(3840, "4K (3840 px)"), (2560, "QHD (2560 px)"), (1920, "Full HD (1920 px)"),
+                    (1280, "HD (1280 px)"), (0, "Otro tamaño…")]
+
+
+def _tag(meta, word):
+    kw = [k.strip() for k in (meta or {}).get("keywords", "").split(",") if k.strip()]
+    if word not in kw:
+        kw.append(word)
+    return dict(meta or {}, keywords=", ".join(kw))
+
+
+def save_production(master_paths, img, dpi, max_side, meta=None, by_type=False):
+    """Copia de producción junto al master: PNG de 8 bits en sRGB, lado mayor ≤ max_side (nunca se agranda).
+    «nombre_master.tif» → «nombre_produccion.png». Sustituye la copia anterior si el master se sobrescribió."""
+    first = os.path.splitext(master_paths[0])[0]
+    folder, name = os.path.split(first)
+    if name.endswith("_master"):
+        name = name[:-len("_master")]
+    if by_type and os.path.basename(folder) in export.TYPE_DIRS.values():
+        folder = os.path.join(os.path.dirname(folder), "PRODUCCION")  # proceso en bloque: carpeta por tipo
+        os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name + "_produccion.png")
+    h, w = img.shape[:2]
+    f = min(1.0, float(max_side) / max(h, w)) if max_side else 1.0
+    small = to_uint8(img)
+    if f < 1.0:
+        small = cv2.resize(small, (max(1, round(w * f)), max(1, round(h * f))), interpolation=cv2.INTER_AREA)
+    tmp = path + ".scanstudio-nuevo.png"
+    export.save_image(tmp, small, max(1, round(dpi * f)), "png", meta=_tag(meta, "producción"))
+    os.replace(tmp, path)
+    return path
+
+
+def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress=None, doc_meta=None,
+             production=None):
     """items: lista de (raw, adj, color, dpi, color_ref, meta). formats: lista de formatos.
     ocr: None o dict(engine, lang, sidecar). Devuelve una lista de rutas por página.
+    production: None o dict(max_side): los archivos guardados son los «master» (nombre_master, palabra clave
+    «master») y además se crea una copia PNG de producción de ese tamaño máximo.
     En el PDF de lote cada página se comprime en cuanto se procesa y se libera su array (memoria acotada)."""
     from ..proc import cancel_event, check_cancel
     if cancel_event() is not __import__("scanstudio.proc", fromlist=["SAVE_CANCEL"]).SAVE_CANCEL:
@@ -302,6 +339,10 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
             progress(f"Guardando página {k + 1} de {n} en {', '.join(f.upper() for f in formats)}…",
                      (k + 0.5) / max(1, n))
         o = dict(ocr, deskew=not adj.get("deskew")) if ocr and "pdf" in formats else None
+        if production:
+            meta = _tag(meta, "master")
+            if dest and not dest.get("overwrite") and not dest["base"].endswith("_master"):
+                dest = dict(dest, base=dest["base"] + "_master")
         if dest and dest.get("overwrite"):  # encima del archivo anterior (la página se modificó tras guardarla)
             base = dest["overwrite"]
             result.append(export.save_multi(os.path.dirname(base), pattern, out, dpi, formats, quality, o, progress,
@@ -310,8 +351,23 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
             result.append(export.save_by_type(dest["dir"], dest["base"], out, dpi, formats, quality, o, progress,
                                               meta=meta, problems=problems))
         else:
-            result.append(export.save_multi(folder, pattern, out, dpi, formats, quality, o, progress, meta=meta,
+            pat = pattern
+            if production:
+                pat = (pat if "{n" in pat else pat + "_{n:03d}") + "_master"
+            result.append(export.save_multi(folder, pat, out, dpi, formats, quality, o, progress, meta=meta,
                                             problems=problems))
+        if production:
+            if progress:
+                progress(f"Creando la copia de producción de la página {k + 1}…", (k + 0.9) / max(1, n))
+            try:
+                result[-1] = list(result[-1]) + [save_production(result[-1], out, dpi,
+                                                                 production.get("max_side", 3840), meta,
+                                                                 by_type=bool(dest))]
+            except Exception as e:  # noqa: BLE001  (el master ya está guardado: sólo se avisa)
+                from ..proc import Cancelled
+                if isinstance(e, Cancelled):
+                    raise
+                problems.append(f"Página {k + 1}: no se pudo crear la copia de producción ({str(e)[:80]})")
         del out
     if pdf_single:
         check_cancel()
@@ -643,8 +699,22 @@ class MainWindow(QMainWindow):
         self.preset_cb = QComboBox()
         for p in v39.PRESETS:
             self.preset_cb.addItem(p.name)
+        self._fill_own_presets()
         self.preset_desc = secondary("")
-        f.addRow("Perfil", self.preset_cb)
+        from PySide6.QtWidgets import QMenu, QToolButton
+        self.preset_btn = QToolButton()
+        self.preset_btn.setText("…")
+        self.preset_btn.setToolTip("Perfiles propios: guardar la configuración actual como perfil, actualizarlo o "
+                                   "eliminarlo")
+        self.preset_btn.setPopupMode(QToolButton.InstantPopup)
+        self._preset_menu = QMenu(self)
+        self._preset_menu.aboutToShow.connect(self._fill_preset_menu)
+        self.preset_btn.setMenu(self._preset_menu)
+        prow = QHBoxLayout()
+        prow.setSpacing(4)
+        prow.addWidget(self.preset_cb, 1)
+        prow.addWidget(self.preset_btn)
+        f.addRow("Perfil", prow)
         f.addRow(self.preset_desc)
         self.area_cb = QComboBox()
         for k, n in AREA_MODES:
@@ -766,6 +836,27 @@ class MainWindow(QMainWindow):
         f.addRow("Calidad JPEG", self.quality_sp)
         self.autosave_chk = QCheckBox("Guardar automáticamente cada escaneo")
         f.addRow(self.autosave_chk)
+        lay.addWidget(g)
+
+        g, f = self._card("Master y producción")
+        self.prod_chk = QCheckBox("Crear también una copia de producción (PNG)")
+        f.addRow(self.prod_chk)
+        self.prod_cb = QComboBox()
+        for px, label in PRODUCTION_SIZES:
+            self.prod_cb.addItem(label, px)
+        self.prod_sp = QSpinBox()
+        self.prod_sp.setRange(256, 20000)
+        self.prod_sp.setSingleStep(100)
+        self.prod_sp.setSuffix(" px")
+        self.prod_sp.setValue(3840)
+        f.addRow("Tamaño máximo", self.prod_cb)
+        f.addRow("Lado mayor", self.prod_sp)
+        f.addRow(secondary("Los archivos de los formatos marcados son los «master» (nombre_master, a resolución "
+                           "completa, con la palabra clave «master»). Además se guarda nombre_produccion.png en "
+                           "8 bits, con el lado mayor reducido a ese tamaño (nunca se agranda), listo para usar."))
+        self.prod_cb.currentIndexChanged.connect(self._prod_size_changed)
+        self.prod_sp.valueChanged.connect(self._prod_value_changed)
+        self.prod_chk.toggled.connect(lambda _on: self._prod_size_changed())
         lay.addWidget(g)
 
         g, f = self._card("Reconocimiento de texto (OCR)")
@@ -1015,6 +1106,8 @@ class MainWindow(QMainWindow):
             "Suite de conversión: cambiar de formato (JPEG, PNG, TIFF, WebP, JPEG 2000, PDF…), tamaño, color o "
             "resolución de muchos archivos a la vez; unir en un PDF (con OCR), TIFF multipágina o separar PDF "
             "en imágenes")
+        act("Comprimir", "Ctrl+Shift+K", self._compress_files, "compress",
+            "Comprimir imágenes y PDF a un peso máximo (p. ej. 2 MB para un trámite) con la mejor calidad posible")
         self.a_config = act("Configuración", "", lambda: None, None,
                             "Guardar configuraciones y elegir cuál se carga al abrir ScanStudio")
         self._build_config_menu(tb)
@@ -1152,7 +1245,12 @@ class MainWindow(QMainWindow):
         self.appearance_cb.blockSignals(True)
         self.appearance_cb.setCurrentIndex(max(0, self.appearance_cb.findData(s.value("appearance", "auto"))))
         self.appearance_cb.blockSignals(False)
-        self.preset_cb.setCurrentIndex(int(s.value("preset", 4)))
+        own = s.value("preset_propio", "", str) or ""
+        i = self.preset_cb.findData(OWN + own) if own else -1
+        self.preset_cb.setCurrentIndex(i if i >= 0 else int(s.value("preset", 4)))
+        self.prod_chk.setChecked(s.value("produccion", "false") in (True, "true"))
+        self.prod_sp.setValue(int(s.value("produccion_px", 3840)))
+        self._prod_value_changed(self.prod_sp.value())
         try:
             ref = json.loads(s.value("color_ref", "") or "null")
             if isinstance(ref, dict):
@@ -1203,7 +1301,11 @@ class MainWindow(QMainWindow):
         s.setValue("ocr_engine", self.ocr_engine_cb.currentData() or "")
         s.setValue("ocr_lang", self.ocr_lang_cb.currentData() or "")
         s.setValue("appearance", self.appearance_cb.currentData())
-        s.setValue("preset", self.preset_cb.currentIndex())
+        own = self._own_name()
+        s.setValue("preset", self.preset_cb.currentIndex() if not own else self._own_presets()[own]["base"])
+        s.setValue("preset_propio", own or "")
+        s.setValue("produccion", self.prod_chk.isChecked())
+        s.setValue("produccion_px", self.prod_sp.value())
         s.setValue("color_lock", self.lock_chk.isChecked())
         s.setValue("suggest_crop", self.suggest_chk.isChecked())
         s.setValue("double_pass", self.double_chk.isChecked())
@@ -1632,7 +1734,21 @@ class MainWindow(QMainWindow):
     def _apply_preset(self, idx):
         if idx < 0:
             return
-        p = v39.PRESETS[idx]
+        own = self._own_name(idx)
+        if idx >= len(v39.PRESETS) and not own:
+            return  # (separador)
+        if own:
+            data = self._own_presets().get(own)
+            if not data:
+                return
+            self._apply_factory(v39.PRESETS[data["base"]])
+            self._config_apply(data["config"])
+            self.preset_desc.setText(f"Perfil propio, basado en «{v39.PRESETS[data['base']].name}». "
+                                     "Para cambiarlo: ajuste lo que quiera y use «…» → Actualizar.")
+            return
+        self._apply_factory(v39.PRESETS[idx])
+
+    def _apply_factory(self, p):
         self.preset_desc.setText(p.description)
         self.dpi_cb.setCurrentIndex(max(0, self.dpi_cb.findData(p.dpi)))
         self.color_cb.setCurrentIndex(max(0, self.color_cb.findData(p.color)))
@@ -3241,12 +3357,12 @@ class MainWindow(QMainWindow):
         return next((i for i, p in enumerate(v39.PRESETS) if p.area == area), -1)
 
     def _home_choice(self, key):
-        if key == "convert":  # ventana propia: el menú sigue debajo
-            self._convert_files()
+        if key in ("convert", "compress"):  # ventana propia: el menú sigue debajo
+            (self._convert_files if key == "convert" else self._compress_files)()
             return
         self._show_workspace()
         if key in ("scan", "book", "multi"):
-            cur = v39.PRESETS[self.preset_cb.currentIndex()].area if self.preset_cb.currentIndex() >= 0 else ""
+            cur = self._base_preset().area if self.preset_cb.currentIndex() >= 0 else ""
             idx = (self._preset_by_area(key) if key != "scan" else
                    (self.preset_cb.currentIndex() if cur not in ("book", "multi") else self._preset_by_area("auto")))
             if idx >= 0:
@@ -3355,7 +3471,7 @@ class MainWindow(QMainWindow):
     def _reset_adjust(self):
         if self.current is not None:
             self._push_undo("Restablecer ajustes")
-        self.adjust.set(v39.PRESETS[self.preset_cb.currentIndex()].adj() if self.current is None
+        self.adjust.set(self._base_preset().adj() if self.current is None
                         else v39.default_adjustments())
         if self.current is not None:
             self.current.adj = self.adjust.get()
@@ -3527,7 +3643,7 @@ class MainWindow(QMainWindow):
         n = len(pages)
         self._bg_save(save_job, self._items(pages, overwrite), folder, self.pattern_edit.text(), formats,
                       self.quality_sp.value(), False, self._ocr_opts() if "pdf" in formats else None,
-                      label=f"{n} página{'s' if n != 1 else ''}",
+                      label=f"{n} página{'s' if n != 1 else ''}", production=self._production(),
                       on_done=lambda paths: (self._saved(paths, pages, silent, after=after) if after
                                              else self._saved(paths, pages, silent)))
 
@@ -3732,7 +3848,8 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- configuraciones
     CONFIG_WIDGETS = ("preset_cb", "dpi_cb", "color_cb", "depth_cb", "area_cb", "paper_cb", "suggest_chk",
                       "orient_chk", "double_chk", "zones_chk", "lock_chk", "quality_sp", "ocr_chk",
-                      "ocr_engine_cb", "ocr_lang_cb", "ocr_txt_chk", "folder_edit", "pattern_edit", "autosave_chk")
+                      "ocr_engine_cb", "ocr_lang_cb", "ocr_txt_chk", "folder_edit", "pattern_edit", "autosave_chk",
+                      "prod_chk", "prod_sp")
 
     def _config_get(self):
         """La configuración actual (escaneo, salida, OCR, ajustes, importación) como diccionario JSON."""
@@ -3859,11 +3976,11 @@ class MainWindow(QMainWindow):
             ap.addAction(n, lambda n=n: self._config_use(n))
         if cfgs:
             ap.addSeparator()
-        for i in range(self.preset_cb.count()):
+        for i in range(len(v39.PRESETS)):
             ap.addAction(f"Perfil: {self.preset_cb.itemText(i)}", lambda i=i: self._config_use(f"perfil:{i}"))
         dm = m.addMenu("Predeterminada al abrir")
         opts = [("", "La última usada (como hasta ahora)")] + [(n, n) for n in sorted(cfgs)] + \
-               [(f"perfil:{i}", f"Perfil: {self.preset_cb.itemText(i)}") for i in range(self.preset_cb.count())]
+               [(f"perfil:{i}", f"Perfil: {self.preset_cb.itemText(i)}") for i in range(len(v39.PRESETS))]
         for key, label in opts:
             a = dm.addAction(label, lambda key=key: self._config_set_default(key))
             a.setCheckable(True)
@@ -3878,6 +3995,127 @@ class MainWindow(QMainWindow):
                         lambda: (dialogs.reset_hidden(self.settings),
                                  self._status("Se volverán a mostrar todos los avisos.")))
         a.setEnabled(k > 0)
+
+    # ---------------------------------------------------------------- master y producción
+    def _production(self):
+        return {"max_side": self.prod_sp.value()} if self.prod_chk.isChecked() else None
+
+    def _prod_size_changed(self, *_):
+        px = self.prod_cb.currentData()
+        on = self.prod_chk.isChecked()
+        self.prod_cb.setEnabled(on)
+        self.prod_sp.setEnabled(on and not px)
+        if px:
+            self.prod_sp.blockSignals(True)
+            self.prod_sp.setValue(px)
+            self.prod_sp.blockSignals(False)
+
+    def _prod_value_changed(self, v):
+        i = self.prod_cb.findData(int(v))
+        self.prod_cb.blockSignals(True)
+        self.prod_cb.setCurrentIndex(i if i >= 0 else self.prod_cb.findData(0))
+        self.prod_cb.blockSignals(False)
+        self._prod_size_changed()
+
+    # ---------------------------------------------------------------- perfiles propios
+    def _own_presets(self):
+        s = self.settings
+        s.beginGroup("perfiles_propios")
+        out = {}
+        for n in s.childKeys():
+            try:
+                d = json.loads(s.value(n))
+                if isinstance(d, dict) and 0 <= int(d.get("base", -1)) < len(v39.PRESETS):
+                    out[n] = d
+            except (TypeError, ValueError):
+                pass
+        s.endGroup()
+        return out
+
+    def _own_name(self, idx=None):
+        d = self.preset_cb.itemData(self.preset_cb.currentIndex() if idx is None else idx)
+        return d[len(OWN):] if isinstance(d, str) and d.startswith(OWN) else None
+
+    def _base_preset(self):
+        own = self._own_name()
+        if own and own in self._own_presets():
+            return v39.PRESETS[self._own_presets()[own]["base"]]
+        return v39.PRESETS[min(max(0, self.preset_cb.currentIndex()), len(v39.PRESETS) - 1)]
+
+    def _fill_own_presets(self, select=None):
+        cb = self.preset_cb
+        cb.blockSignals(True)
+        while cb.count() > len(v39.PRESETS):
+            cb.removeItem(cb.count() - 1)
+        own = self._own_presets()
+        if own:
+            cb.insertSeparator(cb.count())
+            for n in sorted(own, key=str.lower):
+                cb.addItem(f"★ {n}", OWN + n)
+        if select:
+            i = cb.findData(OWN + select)
+            if i >= 0:
+                cb.setCurrentIndex(i)
+        cb.blockSignals(False)
+
+    def _fill_preset_menu(self):
+        m = self._preset_menu
+        m.clear()
+        m.addAction("Guardar la configuración actual como perfil propio…", self._own_save_as)
+        own = self._own_name()
+        if own:
+            m.addAction(f"Actualizar «{own}» con la configuración actual", lambda: self._own_store(own, True))
+            m.addAction(f"Cambiar el nombre de «{own}»…", lambda: self._own_rename(own))
+            m.addAction(f"Eliminar «{own}»", lambda: self._own_delete(own))
+
+    def _own_store(self, name, update=False):
+        cfg = self._config_get()
+        cfg.pop("preset_cb", None)
+        cfg.pop("folder_edit", None)  # la carpeta de salida no forma parte del perfil
+        base = self._own_presets()[name]["base"] if update and name in self._own_presets() else \
+            self.preset_cb.currentIndex() if self.preset_cb.currentIndex() < len(v39.PRESETS) else \
+            v39.PRESETS.index(self._base_preset())
+        self.settings.setValue(f"perfiles_propios/{name}",
+                               json.dumps({"base": int(base), "config": cfg}, ensure_ascii=False))
+        self._fill_own_presets(select=name)
+        self._apply_preset(self.preset_cb.currentIndex())
+        self._status(f"Perfil propio «{name}» {'actualizado' if update else 'guardado'}.")
+
+    def _ask_own_name(self, title, text=""):
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, APP_NAME, title, text=text)
+        name = (name or "").strip().replace("/", "-").replace("\\", "-")
+        return name if ok and name else None
+
+    def _own_save_as(self):
+        name = self._ask_own_name("Nombre del perfil propio:", self._base_preset().name.split(" (")[0] + " (mío)")
+        if not name:
+            return
+        if name in self._own_presets() and QMessageBox.question(
+                self, APP_NAME, f"Ya existe el perfil «{name}». ¿Reemplazarlo?") != QMessageBox.Yes:
+            return
+        self._own_store(name)
+
+    def _own_rename(self, old):
+        new = self._ask_own_name("Nuevo nombre del perfil:", old)
+        if not new or new == old:
+            return
+        if new in self._own_presets():
+            QMessageBox.information(self, APP_NAME, f"Ya existe un perfil llamado «{new}».")
+            return
+        self.settings.setValue(f"perfiles_propios/{new}", self.settings.value(f"perfiles_propios/{old}"))
+        self.settings.remove(f"perfiles_propios/{old}")
+        self._fill_own_presets(select=new)
+        self._status(f"Perfil «{old}» renombrado a «{new}».")
+
+    def _own_delete(self, name):
+        if QMessageBox.question(self, APP_NAME, f"¿Eliminar el perfil propio «{name}»?") != QMessageBox.Yes:
+            return
+        base = self._own_presets().get(name, {}).get("base", 0)
+        self.settings.remove(f"perfiles_propios/{name}")
+        self._fill_own_presets()
+        self.preset_cb.setCurrentIndex(int(base))
+        self._status(f"Perfil propio «{name}» eliminado.")
 
     def _apply_default_config(self):
         name = self.settings.value("config_predeterminada", "") or ""
@@ -3897,6 +4135,13 @@ class MainWindow(QMainWindow):
     def _convert_files(self, paths=None):
         from .convert_dialog import ConvertDialog
         dlg = ConvertDialog(self, TaskManager(self), self.settings)
+        if paths:
+            dlg.add_paths(paths)
+        dlg.exec()
+
+    def _compress_files(self, paths=None):
+        from .compress_dialog import CompressDialog
+        dlg = CompressDialog(self, TaskManager(self), self.settings)
         if paths:
             dlg.add_paths(paths)
         dlg.exec()

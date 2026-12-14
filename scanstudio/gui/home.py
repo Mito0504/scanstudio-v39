@@ -1,5 +1,5 @@
 """Menú principal: elegir qué hacer (escanear, libro, varias fotos, por partes, en serie, editar, importar,
-convertir)."""
+comprimir, convertir)."""
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
@@ -17,6 +17,8 @@ TILES = [
     ("series", "Varias páginas a un PDF", "Escanee página tras página y cree un PDF (con OCR si lo desea).", "pdf"),
     ("edit", "Editar archivos", "Abrir imágenes o PDF para recortar, dividir páginas, ajustar y guardar.", "crop"),
     ("import", "Importar una carpeta", "Escaneos ya hechos: recorte y enderezado automáticos por lotes.", "open"),
+    ("compress", "Comprimir archivos", "Elija el peso máximo (p. ej. 2 MB) y obtenga la mejor calidad que cabe.",
+     "compress"),
     ("convert", "Convertir archivos", "Cambiar formato, tamaño o color de muchos archivos; unir o separar PDF.",
      "saveall"),
 ]
@@ -67,7 +69,7 @@ class HomePanel(QWidget):
         sub.setObjectName("HomeSub")
         outer.addWidget(head)
         outer.addWidget(sub)
-        # las fichas se reparten en 4, 3, 2 o 1 columnas según el ancho (nunca obligan a ensanchar la ventana)
+        # las fichas se reparten en 3, 2 o 1 columnas según el ancho (nunca obligan a ensanchar la ventana)
         body = QWidget()
         body.setObjectName("HomeBody")
         self.grid = QGridLayout(body)
@@ -79,7 +81,7 @@ class HomePanel(QWidget):
             t.clicked.connect(lambda _=False, k=key: self.chosen.emit(k))
             self.tiles[key] = t
         self._cols = 0
-        self._relayout(4)
+        self._relayout(3)
         wrap = QWidget()
         wrap.setObjectName("HomeBody")
         wl = QVBoxLayout(wrap)
@@ -117,7 +119,7 @@ class HomePanel(QWidget):
     def resizeEvent(self, e):
         m = self.layout().contentsMargins()
         avail = self.width() - m.left() - m.right()
-        self._relayout(max(1, min(4, (avail + 14) // (250 + 14))))
+        self._relayout(max(1, min(3, (avail + 14) // (250 + 14))))
         super().resizeEvent(e)
 
     def apply_theme(self, t):
