@@ -135,7 +135,13 @@ def finish_scan(img, mode, warn="", progress=None, orient=True, hint=0, quads=No
     más giro 90/180/270° y enderezado automáticos. Devuelve (imágenes, aviso)."""
     imgs, warn, used = _crop_scan(img, mode, warn, progress, quads)
     out, notes, rots = Crops(), [], []
-    for k, (im2, note, info) in enumerate(_orient_pages(imgs, orient, hint, progress, book=(mode == "book"))):
+    if mode == "book" and len(imgs) == 2 and used[0] and len(used[0]) > 2:
+        # libro: siempre derecho y en orden de lectura (primero la página izquierda)
+        oriented, order = _orient_book(imgs, used[0][2]["g"], hint, progress)
+        imgs, used, oriented = [imgs[i] for i in order], [used[i] for i in order], [oriented[i] for i in order]
+    else:
+        oriented = _orient_pages(imgs, orient, hint, progress)
+    for k, (im2, note, info) in enumerate(oriented):
         out.append(im2)
         if note:
             notes.append(f"{k + 1}: {note}" if len(imgs) > 1 else note)
@@ -196,6 +202,26 @@ def _orient_pages(imgs, orient=True, hint=0, progress=None, book=False):
     return res
 
 
+def _orient_book(imgs, g, hint=0, progress=None):
+    """Las dos páginas de un libro, giradas IGUAL para verse derechas (sólo los giros posibles según el lomo) y
+    enderezadas. Devuelve (resultados como _orient_pages, orden de lectura [izquierda, derecha])."""
+    if progress:
+        progress("Orientando el libro…")
+    rot, why = processing.book_rotation(imgs, g.get("axis", "v"), hint)
+    res = []
+    for im in imgs:
+        info = {"rot": rot, "why": why or "libro"}
+        if im.shape[0] * im.shape[1] > processing.HUGE_PIXELS:
+            im2 = processing.rotate90_big(im, rot) if rot else im
+            note = ""
+        else:
+            im2 = processing.rotate90(im, rot) if rot else im
+            im2, note = processing.straighten_and_orient(im2, deskew="auto", orient=False, info=info)
+            info["rot"], info["why"] = rot, why or "libro"
+        res.append((im2, ", ".join(x for x in (f"girada {rot}°" if rot else "", note) if x), info))
+    return res, processing.book_page_order(g.get("axis", "v"), rot)
+
+
 class Crops(list):
     """Lista de imágenes resultado de un escaneo; .origins[k] = de dónde salió cada una (para poder editar
     después el recorte): {"src": imagen escaneada, "quad": recuadro normalizado en src, "rot": giro 90°}."""
@@ -214,7 +240,9 @@ def split_book_job(src, g, orient=True, file=None, fpage=0, progress=None):
         if progress:
             progress(f"Página {k + 1}/2…")
         crops.append(processing.extract_quad(src, q, inset_px=0))
-    for k, (q, (im, _note, info)) in enumerate(zip(quads, _orient_pages(crops, orient, 0, progress, book=True))):
+    oriented, order = _orient_book(crops, g, 0, progress)  # derechas y la página izquierda primero
+    for k in order:
+        q, (im, _note, info) = quads[k], oriented[k]
         out.append(im)
         o = {"quad": [list(map(float, pt)) for pt in q], "rot": info.get("rot", 0), "skew": info.get("skew", 0.0),
              "spread": {"id": sid, "g": dict(g), "part": k}}

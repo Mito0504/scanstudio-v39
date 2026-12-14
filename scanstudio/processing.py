@@ -747,6 +747,66 @@ def auto_orientation(img, dpi=None):
     return 0, ""
 
 
+def book_rotation(pages, spine_axis, hint=0):
+    """Giro horario común a las dos páginas de un libro abierto para verlo DERECHO.
+    spine_axis: "h" si en el escaneo el lomo es horizontal (páginas una encima de otra) → sólo 90° o 270°;
+    "v" si el lomo es vertical (páginas lado a lado) → sólo 0° o 180°. Las pistas (texto, caras) de AMBAS
+    páginas deciden entre los dos giros posibles. Devuelve (grados, motivo); motivo "" si no hubo pistas."""
+    cands = (90, 270) if spine_axis == "h" else (0, 180)
+    views = []
+    for im in pages:
+        small, _ = downscale(to_uint8(im), 1800)
+        if small.ndim == 3 and small.shape[2] == 4:
+            small = small[..., :3]
+        views.append(np.ascontiguousarray(small))
+    # 1) detector de orientación de Tesseract en cada página (votos ponderados por su confianza)
+    votes = {c: 0.0 for c in cands}
+    for v in views:
+        deg, conf = detect_orientation(v)
+        if conf >= 3.0 and deg in votes:
+            votes[deg] += conf
+    a, b = cands
+    if max(votes.values()) > 0 and max(votes.values()) >= 1.5 * min(votes.values()):
+        return (a if votes[a] >= votes[b] else b), "texto"
+    # 2) caras (fotografías en la página)
+    face = {c: 0.0 for c in cands}
+    for v in views:
+        bgr = v if v.ndim == 3 else cv2.cvtColor(v, cv2.COLOR_GRAY2BGR)
+        bgr, _ = downscale(bgr, 1000)
+        for c in cands:
+            face[c] = max(face[c], _faces_score(np.ascontiguousarray(bgr if c == 0 else cv2.rotate(bgr, _ROT_CODES[c]))))
+    if max(face.values()) >= 0.8 and abs(face[a] - face[b]) >= 0.08:
+        return (a if face[a] > face[b] else b), "cara"
+    # 3) lectura del texto en los dos giros posibles
+    from .export import find_tesseract, tesseract_langs
+    exe = find_tesseract()
+    if exe:
+        langs = tesseract_langs(exe)
+        lang = "+".join(l for l in ("spa", "eng") if l in langs) or "eng"
+        txt = {c: 0.0 for c in cands}
+        for v in views:
+            g = to_gray(v)
+            g, _ = downscale(g, 1600)
+            for c in cands:
+                txt[c] += _text_score(np.ascontiguousarray(g if c == 0 else cv2.rotate(g, _ROT_CODES[c])), exe, lang)
+        if max(txt.values()) >= 600 and max(txt.values()) >= 1.6 * min(txt.values()):
+            return (a if txt[a] > txt[b] else b), "texto"
+    # sin pistas: como la vista previa si encaja; si no, el giro habitual de un libro puesto de lado en la cama
+    if int(hint) % 360 in cands:
+        return int(hint) % 360, "vista previa"
+    return cands[0], ""
+
+
+def book_page_order(spine_axis, rot):
+    """Orden de lectura de las dos mitades (0 = arriba/izquierda en el escaneo) tras girar el libro `rot`° en
+    sentido horario: primero la página que queda a la IZQUIERDA. Devuelve [índice primero, índice segundo]."""
+    d0 = (0.0, -1.0) if spine_axis == "h" else (-1.0, 0.0)  # centro de la mitad 0 respecto al lomo
+    x, y = d0
+    for _ in range((int(rot) % 360) // 90):
+        x, y = -y, x  # giro horario de 90° (eje y hacia abajo)
+    return [0, 1] if x < 0 else [1, 0]
+
+
 def straighten_and_orient(img, deskew="auto", orient=True, hint=0, info=None):
     """Recorte «inteligente»: gira 90/180/270° si el texto lo indica y endereza la inclinación fina.
     deskew="auto": sólo si se detectó texto (en fotos sin texto el enderezado por renglones no es fiable).
