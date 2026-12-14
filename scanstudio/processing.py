@@ -223,10 +223,41 @@ def rotate_any(img, angle, fill=None):
     if img.nbytes >= SAFE_CV_BYTES:  # > ~2 GB: por bloques (warpAffine de OpenCV se desborda)
         px = img.dtype.itemsize * (img.shape[2] if img.ndim == 3 else 1)
         return _warp_tiled(img, np.vstack([M, [0, 0, 1]]), w, h, px)
-    if fill is None:
-        return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-    return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT,
-                          borderValue=fill)
+    if fill is None or not (img.ndim == 2 or img.shape[2] == 3):
+        if fill is None:
+            return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+        return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT,
+                              borderValue=fill)  # con transparencia: las esquinas quedan transparentes
+    return _rotate_page_fill(img, M)
+
+
+def _rotate_page_fill(img, M):
+    """Giro fino de una página SIN esquinas blancas: lo que queda descubierto se rellena con el propio borde de la
+    página reflejado (mismo color, textura y manchas que el margen vecino). El reflejo se toma unos píxeles hacia
+    dentro, para no copiar en la esquina la línea oscura del filo del papel, y la unión se funde suavemente."""
+    h, w = img.shape[:2]
+    main = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
+    valid = cv2.warpAffine(np.full((h, w), 255, np.uint8), M, (w, h), flags=cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    if valid.min() == 255:
+        return main
+    k = int(max(2, round(0.004 * min(h, w))))  # filo del papel que no se copia
+    if h > 4 * k and w > 4 * k:
+        sub = np.ascontiguousarray(img[k:h - k, k:w - k])
+        T = np.array([[1, 0, k], [0, 1, k], [0, 0, 1]], np.float64)
+        M2 = (np.vstack([M, [0, 0, 1]]) @ T)[:2]
+        fill = cv2.warpAffine(sub, M2, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    else:
+        fill = main
+    # peso de la imagen real: 1 dentro, 0 en lo descubierto, con una transición de unos píxeles
+    r = max(1, k // 2)
+    a = cv2.erode(valid, np.ones((2 * r + 1, 2 * r + 1), np.uint8))
+    a = cv2.GaussianBlur(a, (0, 0), r).astype(np.float32) / 255.0
+    if img.ndim == 3:
+        a = a[..., None]
+    out = main.astype(np.float32) * a + fill.astype(np.float32) * (1.0 - a)
+    top = 65535 if img.dtype == np.uint16 else 255
+    return np.clip(np.rint(out), 0, top).astype(img.dtype)
 
 
 def rotate90(img, deg):
