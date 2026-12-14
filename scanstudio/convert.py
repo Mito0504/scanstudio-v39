@@ -91,9 +91,13 @@ def _out_base(folder, stem, suffix, ext):
 
 
 def _ocr_text(img, dpi, ocr):
-    """Texto de una página con Tesseract (para .txt)."""
+    """Texto de una página (para .txt): con el OCR combinado si es el motor elegido (o el predeterminado)."""
     import subprocess
     import tempfile
+    engines = [e for e, _ in export.ocr_engines()]
+    if engines and (ocr or {}).get("engine", engines[0]) in ("combinado", "auto") and engines[0] == "combinado":
+        from . import ocr_combo
+        return ocr_combo.reading_text(ocr_combo.recognize(img, dpi, (ocr or {}).get("lang", ""))) + "\n"
     exe = export.find_tesseract()
     if not exe:
         raise RuntimeError("No hay Tesseract instalado para reconocer texto.")
@@ -183,17 +187,18 @@ def convert(paths, o: Options, progress=None):
                 tiff_writer.close()
                 created.append(tiff_path)
     if o.fmt == "pdf_one" and one_parts:
-        created.append(_write_pdf(o, o.one_name or "Documento unido", one_parts, progress))
+        created.append(_write_pdf(o, o.one_name or "Documento unido", one_parts, progress, union=True))
     if progress:
         progress("Conversión terminada.", 1.0)
     return {"out": created, "failed": failed, "pages": n_pages}
 
 
-def _write_pdf(o: Options, stem, parts, progress=None):
+def _write_pdf(o: Options, stem, parts, progress=None, union=False):
     path = _out_base(o.out_dir, stem, "", ".pdf") + ".pdf"
     if o.ocr and not any(isinstance(p, export.HugePage) for p in parts):
         try:
-            return export.save_pdf_ocr(path, parts, o.quality, progress, **o.ocr)
+            return export.save_pdf_ocr(path, parts, o.quality, progress,
+                                       **dict(o.ocr, markdown=union and o.ocr.get("markdown", True)))
         except Exception as e:  # noqa: BLE001  (sin motor OCR o página sin texto: PDF sin capa de texto)
             from .proc import Cancelled
             if isinstance(e, Cancelled):

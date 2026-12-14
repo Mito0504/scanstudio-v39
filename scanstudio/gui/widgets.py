@@ -516,6 +516,7 @@ class SuggestionBanner(QWidget):
         self.off_btn = QPushButton("No sugerir más")
         self.off_btn.setObjectName("flat")
         lay.addWidget(self.icon)
+        self.text.setMinimumWidth(240)  # (con ajuste de línea, si no, Qt la deja en una columna estrecha)
         lay.addWidget(self.text, 1)
         self.extras = QHBoxLayout()  # botones adicionales de cada aviso (p. ej. «Girar línea»)
         self.extras.setSpacing(6)

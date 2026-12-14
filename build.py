@@ -65,6 +65,11 @@ def build():
            # comprimir PDF conservando el texto buscable (recomprime sólo las imágenes incrustadas)
            "--collect-all", "pikepdf",
            "--hidden-import", "scanstudio.compress", "--hidden-import", "scanstudio.gui.compress_dialog",
+           "--hidden-import", "scanstudio.series_store", "--hidden-import", "scanstudio.ocr_combo",
+           "--hidden-import", "scanstudio.spell", "--hidden-import", "scanstudio.gui.ocr_dialog",
+           # PaddleOCR PP-OCRv5 (RapidOCR + ONNX Runtime), con sus modelos
+           "--collect-all", "rapidocr", "--collect-all", "onnxruntime", "--collect-submodules", "omegaconf",
+           "--hidden-import", "pyclipper", "--hidden-import", "shapely", "--hidden-import", "colorlog",
            # módulos grandes que la app no usa
            "--exclude-module", "tkinter", "--exclude-module", "matplotlib",
            "--exclude-module", "ocrmypdf",
@@ -76,6 +81,13 @@ def build():
            os.path.join(ROOT, "main.py")]
     subprocess.check_call(cmd, cwd=ROOT)
     out = os.path.join(ROOT, "dist", NAME)
+    # (de RapidOCR sólo se usan los modelos PP-OCRv5: detección, orientación y reconocimiento latino)
+    models = os.path.join(out, "_internal", "rapidocr", "models")
+    keep = {"ch_PP-OCRv5_det_mobile.onnx", "ch_ppocr_mobile_v2.0_cls_mobile.onnx", "latin_PP-OCRv5_rec_mobile.onnx"}
+    if os.path.isdir(models):
+        for f in os.listdir(models):
+            if f.endswith(".onnx") and f not in keep:
+                os.remove(os.path.join(models, f))
     for f in ("README.md",):
         shutil.copy(os.path.join(ROOT, f), out)
     z = shutil.make_archive(os.path.join(ROOT, "dist", NAME.replace(" ", "_") + "_Windows"), "zip",

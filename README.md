@@ -41,7 +41,7 @@ este menú al abrir ScanStudio».
 | **Color consistente** | Fija una referencia de color: las correcciones automáticas se calculan una sola vez y se aplican idénticas a todos los escaneos (también entre sesiones). Brillo/contraste del escáner fijos y perfil sRGB incrustado en los archivos. |
 | **Escaneo por partes** | Asistente para fotografías más grandes que la cama: 2, 3, 4, 6, 9 tomas o libre. Indica dónde colocar la foto, comprueba el solapamiento en cada toma, alinea con SIFT + RANSAC (modelo rígido) y refinamiento subpíxel ECC, iguala la exposición y funde sin costuras. También une archivos ya escaneados. |
 | **Salida** | TIFF (LZW / G4 1 bit), PNG, JPEG y PDF con resolución incrustada. PDF de todo el lote, reordenable arrastrando. |
-| **OCR** | Usa los motores ya instalados en el equipo: **OCRmyPDF** (recomendado: gira las páginas automáticamente) o **Tesseract** directo. Idiomas detectados automáticamente (español + inglés). Opción de guardar también el texto en `.txt`. |
+| **OCR** | **Combinado (recomendado):** cada página se lee con *todos* los modelos instalados (Tesseract con español + inglés, español, inglés y español antiguo; **PaddleOCR PP-OCRv5** —el mejor OCR libre actual, vía RapidOCR/ONNX— y el OCR integrado en Windows) y se elige, palabra por palabra, la lectura en la que más coinciden; las tildes y diéresis las deciden los modelos que conocen ese idioma, con ayuda del diccionario. **Idiomas:** español (siempre el predeterminado), inglés, francés, alemán y español antiguo; también combinaciones (español + francés, español + alemán…). También: **OCRmyPDF** o **Tesseract** directo. Opción de guardar también el texto en `.txt`. |
 | **Interfaz** | Diseño inspirado en macOS con tema claro, oscuro o automático según Windows. |
 
 ## Modos del V39 II (medidos en este equipo)
@@ -191,6 +191,31 @@ La app muestra el tiempo estimado antes de escanear.
 Botón **«En serie» (F8)**: escanee página tras página («Escanear página N»), ordénelas arrastrando las miniaturas
 o con ◀ ▶ / «Invertir», y pulse «Terminar y crear PDF» (con OCR si está activado).
 
+**Libros:** por defecto se escanean en serie (opción «Libros: escanear en serie»). Cada página doble se añade al
+mismo libro hasta pulsar **«Terminar libro y crear PDF»**. La serie se guarda sola en disco: con «Pausar», al
+cerrar ScanStudio o tras un corte, queda pendiente y al volver a abrir (o al escanear el libro, o con F8) se ofrece
+**continuarla**, dejarla para más tarde o descartarla.
+
+### Texto reconocido (OCR): revisar y corregir
+
+Las páginas con texto reconocido muestran una **«T»** en su miniatura (naranja si hay palabras dudosas) y, junto al
+número de páginas del lote, el botón **«Texto (OCR): n/N»**. Un clic abre la página y su texto, editable:
+
+- **Fondo naranja**: palabras en las que los modelos no coincidieron. El texto lleva la lectura más probable y
+  las demás quedan como **sugerencias** (con el modelo que las propuso): se ven al pasar el ratón, en la barra de
+  sugerencias al poner el cursor en la palabra y con el **clic derecho**, como en el corrector de Word.
+- **Subrayado rojo**: palabras que no están en el diccionario (sacado de los modelos de Tesseract instalados, más
+  las que usted agregue). El clic derecho propone correcciones y «Agregar al diccionario».
+- **Corregir automáticamente** aplica sólo lo claro (otra lectura del OCR que sí es palabra, una tilde o una
+  confusión típica del OCR: rn→m, cl→d, 1→l…). Se deshace con Ctrl+Z.
+- **Guardar cambios** actualiza el texto de esa página en el PDF ya guardado (y en su `.txt` / `.md`).
+- Las palabras partidas con guion a final de línea se copian **completas** («Man-» + «cha» → «Mancha»), también en
+  el PDF, el `.txt` y el `.md`, aunque continúen en el párrafo o la página siguiente.
+
+**Unión final en Markdown:** al guardar el PDF final de varias páginas (serie, libro, «Exportar PDF», unir al
+importar o convertir a un solo PDF) se guarda también un `.md` con todo el texto, marcando dónde **inicia** y
+**termina** cada página (`<!-- INICIO DE PÁGINA n -->` … `<!-- FIN DE PÁGINA n -->`).
+
 ### Recorte inteligente
 
 Con «Girar y enderezar automáticamente», tras escanear o recortar la app gira 90/180/270° y corrige la
@@ -297,10 +322,13 @@ y carpetas temporales propias: no tocan la configuración ni los archivos del us
 
 Requisitos: Windows 10/11 y el controlador **Epson Scan 2** del V39 II (para el modo «Epson directo» se usa la
 biblioteca `es2command.dll` que instala Epson; **no** se incluye en este repositorio). OCR opcional: Tesseract OCR
-y `pip install ocrmypdf`.
+(con los modelos `spa`, `eng`, `fra`, `deu`, `spa_old` de *tessdata_best*) y `pip install ocrmypdf`. El paquete de
+Windows ya trae PaddleOCR PP-OCRv5 (RapidOCR + ONNX Runtime, Apache-2.0); desde el código:
+`pip install --no-deps rapidocr onnxruntime` más `omegaconf pyclipper shapely colorlog tqdm requests pyyaml six`
+(sin `opencv-python-headless`, que chocaría con `opencv-python`).
 
 ## Licencia
 
 ScanStudio V39 es software libre bajo la **GNU General Public License v3.0** (ver [LICENSE](LICENSE)).
-Incluye el modelo de detección de caras YuNet de OpenCV Zoo (licencia MIT). Epson y Perfection son marcas de
+Incluye el modelo de detección de caras YuNet de OpenCV Zoo (licencia MIT) y los modelos PP-OCRv5 de PaddleOCR con RapidOCR y ONNX Runtime (Apache-2.0 / MIT). Epson y Perfection son marcas de
 Seiko Epson Corporation; este proyecto no está afiliado a Epson.

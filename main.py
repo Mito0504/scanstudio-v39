@@ -32,6 +32,28 @@ if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         rep["scanner_error"] = str(e)
     rep["ocr_engines"] = [n for _, n in export.ocr_engines()]
     rep["ocr_langs"] = export.ocr_languages()
+    if "--ocr" in sys.argv:  # lectura de prueba con todos los modelos (OCR combinado)
+        try:
+            import cv2
+            import numpy as np
+            from scanstudio import ocr_combo
+            img = np.full((160, 900, 3), 250, np.uint8)
+            cv2.putText(img, "Prueba de lectura 2026", (20, 100), cv2.FONT_HERSHEY_DUPLEX, 2, (20, 20, 20), 3)
+            r = ocr_combo.recognize(img, 300, "")
+            rep["ocr_models"] = [m[0] for m in ocr_combo.models_for("")]
+            rep["ocr_read_by"] = r.get("engines")
+            rep["ocr_text"] = ocr_combo.text(r)
+            if ocr_combo.rapid_available() and "PaddleOCR PP-OCRv5 latino" not in (r.get("engines") or []):
+                import tempfile
+                tmp = os.path.join(tempfile.mkdtemp(), "p.png")
+                cv2.imwrite(tmp, img)
+                try:
+                    rep["paddle_words"] = [w["t"] for w in ocr_combo._rapid_words(tmp)]
+                except Exception as e:  # noqa: BLE001
+                    import traceback
+                    rep["paddle_error"] = traceback.format_exc()[-1500:]
+        except Exception as e:  # noqa: BLE001
+            rep["ocr_error"] = repr(e)
     out = json.dumps(rep, ensure_ascii=False, indent=1) + "\n"
     if sys.stdout is not None:
         sys.stdout.write(out)

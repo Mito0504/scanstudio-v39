@@ -16,6 +16,10 @@ os.environ.setdefault("SCANSTUDIO_PROCESSED_DIR", __import__("tempfile").mkdtemp
 os.environ.setdefault("SCANSTUDIO_TEMPLEDGER_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_ledger_"))
 # ni la carpeta de tomas del escaneo por partes
 os.environ.setdefault("SCANSTUDIO_TILES_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_tomas_"))
+# ni el diccionario (palabras añadidas por el usuario) del corrector del OCR
+os.environ.setdefault("SCANSTUDIO_DICT_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_dic_"))
+# ni la serie (libro) sin terminar del usuario
+os.environ.setdefault("SCANSTUDIO_SERIES_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_serie_"))
 # ni el registro de diagnóstico (registro.txt)
 os.environ.setdefault("SCANSTUDIO_LOG_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_registro_"))
 

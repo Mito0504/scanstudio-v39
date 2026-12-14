@@ -83,7 +83,8 @@ def main():
     w._scan()
     wait(app, lambda: not w._busy_flag)
     wait(app, lambda: not w.tasks.busy)
-    w._saved = lambda paths, pages, silent, single=False: (setattr(w, "_last_paths", paths), w._set_busy(False))
+    w._saved = lambda paths, pages, silent, single=False, after=None: (setattr(w, "_last_paths", paths),
+                                                                         w._set_busy(False))
     w._last_paths = None
     w._export_pdf()
     wait(app, lambda: w._last_paths is not None, 180)

@@ -106,7 +106,7 @@ def main():
     w._undo_action()
     check([pg.name for pg in w._pages()] == moved, "orden: se puede deshacer")
     exported = {}
-    w._export_pdf = lambda pages=None: exported.setdefault("pages", [pg.name for pg in pages])
+    w._export_pdf = lambda pages=None, after=None: exported.setdefault("pages", [pg.name for pg in pages])
     w.series_bar.ignore_btn.click()
     check(exported.get("pages") == moved and not w.series_bar.isVisible() and w.series is None,
           f"serie: «Terminar y crear PDF» usa el orden del lote ({exported.get('pages')})")

@@ -14,9 +14,11 @@ from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDockWidget, QFileDialog,
                                QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-                               QSizePolicy, QSpinBox, QStackedWidget, QTabWidget, QToolBar, QVBoxLayout, QWidget)
+                               QSizePolicy, QSpinBox, QStackedWidget, QTabWidget, QToolBar, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from .. import APP_NAME, __version__, export, processing, v39
+from .. import series_store as store
 from ..imgio import downscale, imread, to_uint8
 from ..scanner import ScanRequest, discover
 from . import theme
@@ -341,6 +343,10 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
     compressed = []
     problems = []
     n = len(items)
+    # OCR combinado: resultado (ya hecho o editado) de cada página; se completa al guardar y se devuelve
+    ocr_res = list((ocr or {}).get("results") or [None] * n)
+    ocr_res += [None] * (n - len(ocr_res))
+    ocr_pdf = [None] * n  # (pdf, nº de página) donde quedó el texto de cada página
     for k, item in enumerate(items):
         raw, adj, color, dpi, ref, meta = item[:6]
         dest = item[6] if len(item) > 6 else None  # proceso en bloque: junto al original, una carpeta por tipo
@@ -366,7 +372,8 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
         if progress:
             progress(f"Guardando página {k + 1} de {n} en {', '.join(f.upper() for f in formats)}…",
                      (k + 0.5) / max(1, n))
-        o = dict(ocr, deskew=not adj.get("deskew")) if ocr and "pdf" in formats else None
+        o = (dict(ocr, deskew=not adj.get("deskew"), results=[ocr_res[k]], markdown=False, names=None)
+             if ocr and "pdf" in formats else None)
         if production:
             meta = _tag(meta, "master")
             if dest and not dest.get("overwrite") and not dest["base"].endswith("_master"):
@@ -384,6 +391,9 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
                 pat = (pat if "{n" in pat else pat + "_{n:03d}") + "_master"
             result.append(export.save_multi(folder, pat, out, dpi, formats, quality, o, progress, meta=meta,
                                             problems=problems))
+        if o and o["results"][0]:
+            ocr_res[k] = o["results"][0]
+            ocr_pdf[k] = next(((x, 0) for x in result[-1] if x.lower().endswith(".pdf")), None)
         if production:
             if progress:
                 progress(f"Creando la copia de producción de la página {k + 1}…", (k + 0.9) / max(1, n))
@@ -409,7 +419,9 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
         elif ocr:
             deskew = not any(it[1].get("deskew") for it in items)
             try:
-                export.save_pdf_ocr(path, compressed, quality, progress, deskew=deskew, meta=doc_meta, **ocr)
+                export.save_pdf_ocr(path, compressed, quality, progress, deskew=deskew, meta=doc_meta,
+                                    **dict(ocr, results=ocr_res))
+                ocr_pdf = [(path, k) if ocr_res[k] else None for k in range(n)]
             except Exception as e:  # noqa: BLE001  (páginas sin texto, etc.): el PDF se guarda igualmente
                 from ..proc import Cancelled
                 if isinstance(e, Cancelled):
@@ -420,7 +432,16 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
         else:
             export.save_pdf(path, compressed, quality, meta=doc_meta)
         result = [[path] for _ in items]
-    return {"paths": result, "problems": problems}
+    return {"paths": result, "problems": problems, "ocr": ocr_res, "ocr_pdf": ocr_pdf}
+
+
+def ocr_page_job(raw, adj, color, dpi, ref, lang, progress=None):
+    """Reconoce el texto de una página (a resolución completa, con sus ajustes) con el OCR combinado."""
+    from .. import ocr_combo
+    if progress:
+        progress("Preparando la página para reconocer el texto…", 0.05)
+    out = processing.process_any(raw, adj, color, dpi, color_ref=ref)
+    return ocr_combo.recognize(out, dpi, lang, progress)
 
 
 def open_job(paths, progress=None):
@@ -593,7 +614,7 @@ class MainWindow(QMainWindow):
         self.series_bar.accepted.connect(self._scan)
         self.series_bar.dismissed.connect(self._series_finish)
         self.series_bar.disable_requested.connect(self._series_stop)
-        self.series_bar.off_btn.setText("Salir del modo serie")
+        self.series_bar.off_btn.setText("Pausar")
         cl.addWidget(self.series_bar)
         cl.addWidget(self.banner)
         cl.addWidget(self.view, 1)
@@ -617,6 +638,8 @@ class MainWindow(QMainWindow):
         self._undo_init()
         self.setAcceptDrops(True)
         self.series = None  # páginas del escaneo en serie en curso (o None)
+        self.series_kind = "series"  # «book» (libro) o «series» (documento página a página)
+        self.series_started = None
         self.live_timer = QTimer(self)
         self.live_timer.setInterval(350)
         self.live_timer.timeout.connect(self._live_tick)
@@ -635,6 +658,7 @@ class MainWindow(QMainWindow):
         self._build_status()
         self._load_settings()
         self._apply_default_config()
+        QTimer.singleShot(600, self._series_offer_startup)
         self._apply_theme()
         self._refresh_devices()
         self.view.selection_changed.connect(self._update_info)
@@ -774,6 +798,13 @@ class MainWindow(QMainWindow):
                                   "recorta cada imagen y el original completo se guarda en la carpeta «Originales».\n"
                                   "Activado: se escanea sólo la zona de cada imagen (más rápido, sin original).")
         f.addRow(self.zones_chk)
+        self.book_series_chk = QCheckBox("Libros: escanear en serie (hasta pulsar «Terminar libro»)")
+        self.book_series_chk.setChecked(True)
+        self.book_series_chk.setToolTip(
+            "Cada página doble escaneada se añade al mismo libro hasta pulsar «Terminar libro y crear PDF».\n"
+            "Si no se termina (pausa, cierre de la app, corte de luz), la serie queda guardada y se puede "
+            "continuar después.")
+        f.addRow(self.book_series_chk)
         lay.addWidget(g)
 
         g, f = self._card("Calidad")
@@ -896,6 +927,12 @@ class MainWindow(QMainWindow):
         f.addRow("Motor", self.ocr_engine_cb)
         f.addRow("Idioma", self.ocr_lang_cb)
         f.addRow(self.ocr_txt_chk)
+        self.ocr_md_chk = QCheckBox("Al unir en un PDF: todo el texto en Markdown (.md)")
+        self.ocr_md_chk.setChecked(True)
+        self.ocr_md_chk.setToolTip("Junto al PDF final de varias páginas (serie, libro, «Exportar PDF», unir al "
+                                   "importar) se guarda un .md con todo el texto reconocido, marcando dónde\n"
+                                   "inicia y termina cada página (con lo revisado a mano en «Texto (OCR)»).")
+        f.addRow(self.ocr_md_chk)
         self.ocr_info = secondary("Buscando motores OCR instalados…")
         f.addRow(self.ocr_info)
         lay.addWidget(g)
@@ -990,6 +1027,13 @@ class MainWindow(QMainWindow):
         col0.addWidget(hdr)
         self.batch_count = secondary("Sin páginas")
         col0.addWidget(self.batch_count)
+        self.ocr_btn = QToolButton()
+        self.ocr_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.ocr_btn.setAutoRaise(True)
+        self.ocr_btn.setCursor(Qt.PointingHandCursor)
+        self.ocr_btn.clicked.connect(lambda: self._ocr_view())
+        self.ocr_btn.hide()
+        col0.addWidget(self.ocr_btn)
         col0.addStretch(1)
         lay.addLayout(col0)
         self.batch = QListWidget()
@@ -999,6 +1043,8 @@ class MainWindow(QMainWindow):
         self.batch.setIconSize(QSize(104, 104))
         self.batch.setMinimumHeight(60)
         self.batch.installEventFilter(self)  # miniaturas proporcionales a la altura del panel
+        self.batch_vp = self.batch.viewport()
+        self.batch_vp.installEventFilter(self)  # clic en el distintivo «T»: ver/editar el texto reconocido
         self.batch.setSpacing(4)
         self.batch.setMovement(QListWidget.Snap)
         self.batch.setDragDropMode(QAbstractItemView.InternalMove)
@@ -1091,8 +1137,9 @@ class MainWindow(QMainWindow):
         tb.widgetForAction(self.a_scan).setObjectName("primary")
         self.a_stitch = act("Por partes", "F7", self._stitch_wizard, "stitch",
                             "Escanear una fotografía grande en varias tomas y unirlas")
-        self.a_series = act("En serie", "F8", self._series_start, "series",
-                            "Escanear varias páginas seguidas y crear un PDF de varias páginas")
+        self.a_series = act("En serie", "F8", lambda: self._series_start(
+            "book" if self.area_cb.currentData() == "book" else "series"), "series",
+            "Escanear varias páginas seguidas y crear un PDF de varias páginas (o continuar la serie pendiente)")
         self.a_resume = act("Reanudar", "F9", self._resume_scan, "scan",
                             "Continuar un escaneo que se detuvo, justo donde quedó (no mueva el original)")
         self.a_resume.setEnabled(False)
@@ -1203,7 +1250,29 @@ class MainWindow(QMainWindow):
             side = int(max(40, min(320, ev.size().height() - 52)))
             if side != self.batch.iconSize().height():
                 self.batch.setIconSize(QSize(side, side))
+        elif obj is getattr(self, "batch_vp", None) and ev.type() == QEvent.MouseButtonRelease \
+                and ev.button() == Qt.LeftButton:
+            page = self._ocr_badge_hit(ev.position().toPoint())
+            if page is not None:
+                QTimer.singleShot(0, lambda: self._ocr_view(page))
+                return True
         return super().eventFilter(obj, ev)
+
+    def _ocr_badge_hit(self, pos):
+        """La página cuyo distintivo «T» (texto reconocido) está bajo el clic, o None."""
+        it = self.batch.itemAt(pos)
+        page = it.data(Qt.UserRole) if it is not None else None
+        if page is None or not getattr(page, "ocr", None):
+            return None
+        r = self.batch.visualItemRect(it)
+        side = self.batch.iconSize().width()
+        h, w = page.small.shape[:2]
+        sc = side / max(h, w)
+        pw, ph = w * sc, h * sc
+        right = r.center().x() + pw / 2
+        top = r.top() + 2 + (side - ph) / 2
+        zone = max(14.0, 0.34 * min(pw, ph))
+        return page if right - zone <= pos.x() <= right + 4 and top - 4 <= pos.y() <= top + zone else None
 
     # ---------------------------------------------------------------- antes / después
     def _compare(self, on):
@@ -1270,6 +1339,7 @@ class MainWindow(QMainWindow):
         self.autosave_chk.setChecked(s.value("autosave", "true") in (True, "true"))
         self.ocr_chk.setChecked(s.value("ocr", "true") in (True, "true"))
         self.ocr_txt_chk.setChecked(s.value("ocr_txt", "false") in (True, "true"))
+        self.ocr_md_chk.setChecked(s.value("ocr_md", "true") in (True, "true"))
         self.appearance_cb.blockSignals(True)
         self.appearance_cb.setCurrentIndex(max(0, self.appearance_cb.findData(s.value("appearance", "auto"))))
         self.appearance_cb.blockSignals(False)
@@ -1291,6 +1361,7 @@ class MainWindow(QMainWindow):
         self.suggest_chk.blockSignals(False)
         self.double_chk.setChecked(s.value("double_pass", "false") in (True, "true"))
         self.orient_chk.setChecked(s.value("auto_orient", "true") in (True, "true"))
+        self.book_series_chk.setChecked(s.value("libro_en_serie", "true") in (True, "true"))
         try:
             tpl = json.loads(s.value("meta_template", "") or "{}")
             self._meta_tpl = tpl if isinstance(tpl, dict) else {}
@@ -1326,7 +1397,9 @@ class MainWindow(QMainWindow):
         s.setValue("autosave", self.autosave_chk.isChecked())
         s.setValue("ocr", self.ocr_chk.isChecked())
         s.setValue("ocr_txt", self.ocr_txt_chk.isChecked())
-        s.setValue("ocr_engine", self.ocr_engine_cb.currentData() or "")
+        s.setValue("ocr_md", self.ocr_md_chk.isChecked())
+        if self.ocr_engine_cb.count():
+            s.setValue("ocr_motor", self.ocr_engine_cb.currentData() or "")
         s.setValue("ocr_lang", self.ocr_lang_cb.currentData() or "")
         s.setValue("appearance", self.appearance_cb.currentData())
         own = self._own_name()
@@ -1338,6 +1411,7 @@ class MainWindow(QMainWindow):
         s.setValue("suggest_crop", self.suggest_chk.isChecked())
         s.setValue("double_pass", self.double_chk.isChecked())
         s.setValue("auto_orient", self.orient_chk.isChecked())
+        s.setValue("libro_en_serie", self.book_series_chk.isChecked())
         s.setValue("meta_template", json.dumps(self._meta_tpl, ensure_ascii=False))
         s.setValue("color_ref", json.dumps({"params": self.color_ref, "label": self.color_ref_label})
                    if self.color_ref is not None else "")
@@ -1365,7 +1439,11 @@ class MainWindow(QMainWindow):
                     != QMessageBox.Yes:
                 e.ignore()
                 return
-        unsaved = [p for p in self._pages() if not p.saved_path]
+        if self.series is not None or self._series_paused_pages():
+            self.tasks.wait_all(30000)  # imágenes de la serie que aún se están escribiendo
+            self._series_sync(wait=True)
+        kept = {id(p) for p in self._series_paused_pages()} | {id(p) for p in (self.series or [])}
+        unsaved = [p for p in self._pages() if not p.saved_path and id(p) not in kept]
         if unsaved and QMessageBox.question(
                 self, APP_NAME, f"Hay {len(unsaved)} página(s) sin guardar. ¿Salir y descartarlas?") \
                 != QMessageBox.Yes:
@@ -1600,12 +1678,15 @@ class MainWindow(QMainWindow):
         for k, n in engines:
             self.ocr_engine_cb.addItem(n, k)
         self.ocr_lang_cb.clear()
-        names = {"spa+eng": "Español + inglés", "spa": "Español", "eng": "Inglés",
-                 "spa_old+spa": "Español antiguo + moderno (impresos antiguos)", "spa_old": "Español antiguo"}
+        names = {"spa+eng": "Español + inglés (predeterminado)", "spa": "Español", "eng": "Inglés",
+                 "spa_old+spa": "Español antiguo + moderno (impresos antiguos)", "spa_old": "Español antiguo",
+                 "fra": "Francés", "deu": "Alemán", "spa+fra": "Español + francés", "spa+deu": "Español + alemán",
+                 "spa+eng+fra+deu": "Español + inglés + francés + alemán"}
         for l in langs:
             self.ocr_lang_cb.addItem(names.get(l, l), l)
         s = self.settings
-        self.ocr_engine_cb.setCurrentIndex(max(0, self.ocr_engine_cb.findData(s.value("ocr_engine", ""))))
+        self.ocr_engine_cb.setCurrentIndex(max(0, self.ocr_engine_cb.findData(s.value("ocr_motor", "combinado"))))
+        # (el español es siempre el predeterminado: «spa+eng» va primero en la lista)
         self.ocr_lang_cb.setCurrentIndex(max(0, self.ocr_lang_cb.findData(s.value("ocr_lang", ""))))
         ok = bool(engines)
         self.ocr_info.setText(("Detectado en este equipo: " + desc) if ok else
@@ -1617,14 +1698,51 @@ class MainWindow(QMainWindow):
 
     def _ocr_toggled(self, *_):
         on = self.ocr_chk.isChecked() and self.ocr_chk.isEnabled()
-        for w in (self.ocr_engine_cb, self.ocr_lang_cb, self.ocr_txt_chk):
+        for w in (self.ocr_engine_cb, self.ocr_lang_cb, self.ocr_txt_chk, self.ocr_md_chk):
             w.setEnabled(on)
 
-    def _ocr_opts(self):
+    def _ocr_opts(self, pages=None):
         if not (self.ocr_chk.isChecked() and self.ocr_chk.isEnabled() and self.ocr_engine_cb.count()):
             return None
-        return {"engine": self.ocr_engine_cb.currentData(), "lang": self.ocr_lang_cb.currentData() or "",
-                "sidecar": self.ocr_txt_chk.isChecked()}
+        o = {"engine": self.ocr_engine_cb.currentData(), "lang": self.ocr_lang_cb.currentData() or "",
+             "sidecar": self.ocr_txt_chk.isChecked(), "markdown": self.ocr_md_chk.isChecked()}
+        if pages and o["engine"] == "combinado":
+            o["results"] = [self._ocr_valid(p) for p in pages]  # (lo ya reconocido o revisado no se repite)
+        return o
+
+    # ---------------------------------------------------------------- texto reconocido (OCR) de cada página
+    @staticmethod
+    def _ocr_sig(p):
+        import json
+        return (id(p.raw), tuple(p.raw.shape), json.dumps(p.adj, sort_keys=True, default=str), p.color,
+                id(p.color_ref))
+
+    def _ocr_valid(self, p):
+        """El texto de la página si sigue valiendo: lo revisado a mano siempre; lo automático, si la imagen no
+        cambió desde que se reconoció."""
+        r = getattr(p, "ocr", None)
+        if r and (r.get("edited") or getattr(p, "ocr_sig", None) == self._ocr_sig(p)):
+            return r
+        return None
+
+    def _set_ocr(self, p, res, pdf=None):
+        p.ocr = res
+        p.ocr_sig = self._ocr_sig(p)
+        if pdf is not None:
+            p.ocr_pdf = pdf
+        self._update_thumb(p)
+        self._update_count()
+
+    def _ocr_view(self, page=None):
+        from .ocr_dialog import OcrDialog
+        pages = self._pages()
+        if not pages:
+            QMessageBox.information(self, APP_NAME, "El lote está vacío.")
+            return
+        page = page or self.current or next((p for p in pages if getattr(p, "ocr", None)), pages[0])
+        dlg = OcrDialog(self, pages, pages.index(page) if page in pages else 0)
+        dlg.exec()
+        self._update_count()
 
     # ---------------------------------------------------------------- color consistente
     def _active_ref(self):
@@ -1918,6 +2036,28 @@ class MainWindow(QMainWindow):
         q = len(self._import_queue or [])
         if q:
             self.batch_count.setText(self.batch_count.text() + f"\n{q} en cola")
+        self._update_ocr_btn()
+
+    def _update_ocr_btn(self):
+        if not hasattr(self, "ocr_btn"):
+            return
+        from .. import ocr_combo
+        pages = self._pages()
+        done = [p for p in pages if getattr(p, "ocr", None)]
+        if not done:
+            self.ocr_btn.hide()
+            return
+        doubt = sum(ocr_combo.stats(p.ocr)["doubt"] for p in done if not p.ocr.get("edited"))
+        pm = QPixmap(40, 40)
+        pm.fill(Qt.transparent)
+        flag = next((p.ocr for p in done if ocr_combo.stats(p.ocr)["doubt"] and not p.ocr.get("edited")),
+                    {"lines": [], "edited": True})
+        self.ocr_btn.setIcon(QIcon(self._ocr_badge(pm, flag, full=True)))
+        self.ocr_btn.setText(f"Texto (OCR): {len(done)}/{len(pages)}")
+        self.ocr_btn.setToolTip("Se reconoció el texto de " + (f"{len(done)} de {len(pages)} páginas" if len(done) <
+                                len(pages) else "todas las páginas") + ".\nClic: ver y editar el texto" +
+                                (f" ({doubt} palabras dudosas por revisar)." if doubt else "."))
+        self.ocr_btn.show()
 
     # ---------------------------------------------------------------- vista previa
     def _preview(self):
@@ -2446,6 +2586,12 @@ class MainWindow(QMainWindow):
             return
         self._scan_single = None
         mode = self.area_cb.currentData()
+        if mode == "book" and self.book_series_chk.isChecked() and self.series is None and \
+                not getattr(self, "_series_later", False):
+            if not self._series_start("book"):  # (o continúa la serie pendiente)
+                # «Más tarde»: la serie pendiente se conserva y los escaneos van sueltos (no se vuelve a preguntar)
+                self._series_later = True
+                self._status("Serie pendiente conservada; este escaneo se hace fuera de la serie.")
         if mode == "selection" and not self._area_mm():
             if self.preview_img is None:
                 QMessageBox.information(self, APP_NAME, "Haga primero una vista previa (F5) y arrastre para "
@@ -2672,35 +2818,187 @@ class MainWindow(QMainWindow):
         return max(0.0, one - many)
 
     # ---------------------------------------------------------------- escaneo en serie (PDF de varias páginas)
-    def _series_start(self):
+    def _series_start(self, kind="series"):
+        """Empieza (o continúa, si hay una pendiente) una serie. Devuelve False si el usuario lo dejó para luego."""
         if self.series is not None:
-            return
-        self.series = []
+            return True
+        if store.load() is not None:
+            choice = self._series_offer()
+            if choice == "resume":
+                return self._series_resume()
+            if choice != "discard":
+                return False
+        self.series, self.series_kind = [], kind
+        self.series_started = None
         self.series_bar.icon.setPixmap(theme.icon("series", self.t["accent"], 20).pixmap(20, 20))
         self._series_update()
-        self._status("Modo serie: coloque la primera página y pulse «Escanear página 1» (o F6).")
+        what = "la primera página doble del libro" if kind == "book" else "la primera página"
+        self._status(f"Modo serie: coloque {what} y pulse «Escanear» (F6).")
+        return True
 
     def _series_update(self):
         if self.series is None:
             return
         self.series = [p for p in self.series if self._item_for(p) is not None]  # quitar las eliminadas
         n = len(self.series)
-        self.series_bar.show_message(
-            f"<b>Escaneo en serie</b> · {n} página{'s' if n != 1 else ''}. Coloque la siguiente página y pulse "
-            "«Escanear». <span style='color:gray'>Ordene arrastrando las miniaturas o con ◀ ▶.</span>",
-            f"Escanear página {n + 1}", "Terminar y crear PDF")
+        if self.series_kind == "book":
+            self.series_bar.show_message(
+                f"<b>Libro en serie · {n} pág.</b><br><span style='color:gray'>Se guarda solo; puede "
+                "continuarlo después.</span>",
+                f"Escanear págs. {n + 1}–{n + 2}", "Terminar libro y crear PDF")
+        else:
+            self.series_bar.show_message(
+                f"<b>Escaneo en serie</b> · {n} página{'s' if n != 1 else ''}. Coloque la siguiente página y pulse "
+                "«Escanear». <span style='color:gray'>Ordene arrastrando las miniaturas o con ◀ ▶. Se guarda "
+                "sola: puede continuar después.</span>",
+                f"Escanear página {n + 1}", "Terminar y crear PDF")
         self.series_bar.ignore_btn.setEnabled(n > 0)
+        self.series_bar.off_btn.setText("Pausar")
+        self.series_bar.off_btn.setToolTip("Deja la serie guardada para continuarla después (también tras cerrar "
+                                           "ScanStudio)")
+        self._series_sync()
+
+    # ---- guardado en disco (para continuar después)
+    def _series_entry(self, p):
+        return {"id": p.series_id, "name": p.name, "dpi": p.dpi, "color": p.color, "adj": dict(p.adj),
+                "meta": dict(p.meta), "saved_path": p.saved_path}
+
+    def _series_store(self, pages):
+        """Escribe en disco (en segundo plano) las imágenes de páginas nuevas o cambiadas de la serie."""
+        todo = []
+        for p in pages:
+            if not getattr(p, "series_id", None):
+                p.series_id = store.new_id()
+            if getattr(p, "series_raw", None) is not p.raw:
+                p.series_raw = p.raw
+                todo.append((p.series_id, p.raw))
+        if todo:
+            self.tasks.run(store.save_images, todo, on_error=lambda m: self._status(
+                f"No se pudo guardar la serie para continuarla después: {m}"))
+
+    def _series_sync(self, wait=False):
+        """Orden, ajustes y datos de la serie en disco (y las imágenes que hayan cambiado)."""
+        pages = self.series if self.series is not None else self._series_paused_pages()
+        if self.series is None and not pages:
+            return
+        pages = [p for p in self._pages() if p in pages]  # en el orden actual del lote
+        if wait:
+            for p in pages:
+                if not getattr(p, "series_id", None):
+                    p.series_id = store.new_id()
+                if getattr(p, "series_raw", None) is not p.raw:
+                    store.save_image(p.series_id, p.raw)
+                    p.series_raw = p.raw
+        else:
+            self._series_store(pages)
+        try:
+            d = store.write_manifest(self.series_kind, [self._series_entry(p) for p in pages], self.series_started)
+            self.series_started = d["started"]
+        except OSError as e:
+            self._status(f"No se pudo guardar la serie para continuarla después: {e}")
+
+    def _series_paused_pages(self):
+        return [p for p in self._pages() if getattr(p, "series_paused", False)]
 
     def _series_finish(self):
         pages = [p for p in self._pages() if p in (self.series or [])]  # en el orden actual del lote
         if not pages:
             return
-        self._series_stop()
-        self._export_pdf(pages)
-
-    def _series_stop(self):
+        self._series_sync()
         self.series = None
         self.series_bar.hide()
+        for p in pages:
+            p.series_paused = True  # hasta que el PDF esté guardado, la serie sigue en disco
+
+        def done():
+            store.clear()  # PDF guardado: la serie ya no hace falta
+            for p in pages:
+                p.series_paused = False
+            self._status(f"{'Libro terminado' if self.series_kind == 'book' else 'Serie terminada'}: PDF de "
+                         f"{len(pages)} páginas guardado.")
+        self._export_pdf(pages, after=done)
+
+    def _series_stop(self):
+        """«Pausar»: la serie queda guardada en disco para continuarla después (también tras cerrar la app)."""
+        if self.series is None:
+            self.series_bar.hide()
+            return
+        pages = list(self.series)
+        for p in pages:
+            p.series_paused = True
+        self._series_sync()
+        self.series = None
+        self.series_bar.hide()
+        if pages:
+            self._status(f"Serie en pausa ({len(pages)} páginas): continúela cuando quiera con «En serie» (F8)"
+                         + (" o «Escanear» con el libro." if self.series_kind == "book" else "."))
+        else:
+            store.clear()
+
+    def _series_offer(self):
+        """Pregunta qué hacer con la serie pendiente: «resume», «later» o «discard»."""
+        d = store.load()
+        if d is None:
+            return "none"
+        n = len(d["pages"])
+        what = "un libro" if d.get("kind") == "book" else "una serie"
+        when = (d.get("updated") or "").replace("T", " a las ")
+        box = QMessageBox(QMessageBox.Question, APP_NAME,
+                          f"Hay {what} sin terminar con {n} página{'s' if n != 1 else ''} (última vez: {when}).\n\n"
+                          "¿Quiere continuarlo ahora?", parent=self)
+        b_resume = box.addButton("Continuar", QMessageBox.AcceptRole)
+        box.addButton("Más tarde", QMessageBox.RejectRole)
+        b_discard = box.addButton("Descartarlo…", QMessageBox.DestructiveRole)
+        box.setDefaultButton(b_resume)
+        box.exec()
+        if box.clickedButton() is b_resume:
+            return "resume"
+        if box.clickedButton() is b_discard:
+            if QMessageBox.question(self, APP_NAME, f"¿Descartar {what} sin terminar? Se borrarán sus {n} "
+                                    "páginas guardadas para continuar (los archivos que ya guardó usted no se "
+                                    "tocan).") == QMessageBox.Yes:
+                for p in self._series_paused_pages():
+                    p.series_paused = False
+                store.clear()
+                return "discard"
+        return "later"
+
+    def _series_offer_startup(self):
+        if self.series is None and not self._series_paused_pages() and store.load() is not None:
+            if self._series_offer() == "resume":
+                self._series_resume()
+
+    def _series_resume(self):
+        """Continúa la serie pendiente: si sus páginas siguen en el lote (pausa) se retoman; si no, se cargan."""
+        d = store.load()
+        if d is None:
+            return False
+        ids = [e["id"] for e in d["pages"]]
+        here = {getattr(p, "series_id", None): p for p in self._pages()}
+        pages = []
+        self._show_workspace()
+        for e in d["pages"]:
+            p = here.get(e["id"])
+            if p is None:
+                img = store.read_image(e)
+                if img is None:
+                    continue
+                p = Page(img, e.get("dpi", 300), e.get("color", "color"), e.get("adj") or v39.default_adjustments(),
+                         name=e.get("name"), meta=e.get("meta") or {})
+                p.series_id, p.series_raw = e["id"], p.raw
+                p.saved_path = e.get("saved_path")
+                p.crop_dismissed = True
+                self._add_page(p)
+            p.series_paused = False
+            pages.append(p)
+        self.series, self.series_kind = pages, d.get("kind", "series")
+        self.series_started = d.get("started")
+        self.series_bar.icon.setPixmap(theme.icon("series", self.t["accent"], 20).pixmap(20, 20))
+        self._series_update()
+        if pages:
+            self._select_page(pages[-1])
+        self._status(f"Serie retomada: {len(pages)} de {len(ids)} páginas. Coloque la siguiente y pulse «Escanear».")
+        return True
 
     # ---------------------------------------------------------------- ordenar páginas
     def _move_selected(self, delta):
@@ -2856,6 +3154,7 @@ class MainWindow(QMainWindow):
             self._save_original(original, dpi, color, adj, len(pages))
         if self.series is not None:
             self.series += pages
+            self._series_store(pages)
             self._series_update()
         if partial:
             from ..proc import log
@@ -3397,12 +3696,14 @@ class MainWindow(QMainWindow):
                 self.preset_cb.setCurrentIndex(idx)
             what = {"scan": "el documento o la foto", "book": "el libro abierto, boca abajo",
                     "multi": "las fotos (separadas ≥ 5 mm)"}[key]
+            if key == "book" and self.book_series_chk.isChecked() and self.series is None:
+                self._series_start("book")
             self._status(f"Coloque {what} sobre el cristal y pulse «Vista previa» (F5) para ajustar el recorte; "
                          "luego «Escanear» (F6).")
         elif key == "stitch":
             self._stitch_wizard()
         elif key == "series":
-            self._series_start()
+            self._series_start("series")
         elif key == "edit":
             self._open_images()
         elif key == "import":
@@ -3428,9 +3729,35 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         src = img if img is not None else page.small
-        item.setIcon(QIcon(QPixmap.fromImage(to_qimage(src, 320))))
+        pm = QPixmap.fromImage(to_qimage(src, 320))
+        if getattr(page, "ocr", None):
+            pm = self._ocr_badge(pm, getattr(page, "ocr", None))
+        item.setIcon(QIcon(pm))
         item.setText(("✓ " if page.saved_path else "") + page.name)
         item.setToolTip(page.size_text() + (f"\n{page.saved_path}" if page.saved_path else ""))
+
+    def _ocr_badge(self, pm, res, full=False):
+        """Distintivo «T» (texto reconocido) en la esquina de la miniatura; naranja si hay palabras dudosas."""
+        from PySide6.QtGui import QPainter, QColor, QFont
+        from .. import ocr_combo
+        pm = QPixmap(pm)
+        d = pm.width() - 2 if full else max(22, int(min(pm.width(), pm.height()) * 0.24))
+        doubt = ocr_combo.stats(res)["doubt"] and not res.get("edited")
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#E8890C" if doubt else "#1F8F4E"))
+        r = (pm.rect().adjusted(1, 1, -1, -1) if full else
+             pm.rect().adjusted(pm.width() - d - 3, 3, -3, -(pm.height() - d - 3)))
+        p.drawRoundedRect(r, d * 0.25, d * 0.25)
+        p.setPen(QColor("white"))
+        f = QFont()
+        f.setBold(True)
+        f.setPixelSize(int(d * 0.62))
+        p.setFont(f)
+        p.drawText(r, Qt.AlignCenter, "T")
+        p.end()
+        return pm
 
     def _select_page(self, page):
         it = self._item_for(page)
@@ -3670,7 +3997,7 @@ class MainWindow(QMainWindow):
             p.want_exts = [export.FORMATS[f] for f in formats]
         n = len(pages)
         self._bg_save(save_job, self._items(pages, overwrite), folder, self.pattern_edit.text(), formats,
-                      self.quality_sp.value(), False, self._ocr_opts() if "pdf" in formats else None,
+                      self.quality_sp.value(), False, self._ocr_opts(pages) if "pdf" in formats else None,
                       label=f"{n} página{'s' if n != 1 else ''}", production=self._production(),
                       on_done=lambda paths: (self._saved(paths, pages, silent, after=after) if after
                                              else self._saved(paths, pages, silent)))
@@ -3699,7 +4026,7 @@ class MainWindow(QMainWindow):
     def _formats(self):
         return [k for k, cb in self.format_checks.items() if cb.isChecked()]
 
-    def _export_pdf(self, pages=None):
+    def _export_pdf(self, pages=None, after=None):
         pages = pages if pages else self._pages()
         if not pages:
             QMessageBox.information(self, APP_NAME, "El lote está vacío.")
@@ -3708,8 +4035,9 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         self._bg_save(save_job, self._items(pages), folder, self.pattern_edit.text(), ["pdf"], self.quality_sp.value(),
-                      True, self._ocr_opts(), label=f"PDF de {len(pages)} páginas",
-                      on_done=lambda paths: self._saved(paths, pages, False, True), doc_meta=dict(pages[0].meta))
+                      True, self._ocr_opts(pages), label=f"PDF de {len(pages)} páginas",
+                      on_done=lambda paths: self._saved(paths, pages, False, True, after=after),
+                      doc_meta=dict(pages[0].meta))
 
     # ---------------------------------------------------------------- guardado en segundo plano
     _bg_queue = None
@@ -3833,6 +4161,10 @@ class MainWindow(QMainWindow):
                 self._block_problem_list = getattr(self, "_block_problem_list", []) + list(problems)
             else:
                 QMessageBox.warning(self, APP_NAME, "Se guardó, con avisos:\n\n" + "\n".join(problems))
+        if isinstance(res, dict) and res.get("ocr"):
+            for k, p in enumerate(pages):
+                if k < len(res["ocr"]) and res["ocr"][k]:
+                    self._set_ocr(p, res["ocr"][k], (res.get("ocr_pdf") or [None] * len(pages))[k])
         for k, p in enumerate(pages):
             p.saved_path = paths[k][0]
             p.saved_paths = paths[k]
@@ -3876,8 +4208,8 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- configuraciones
     CONFIG_WIDGETS = ("preset_cb", "dpi_cb", "color_cb", "depth_cb", "area_cb", "paper_cb", "suggest_chk",
                       "orient_chk", "double_chk", "zones_chk", "lock_chk", "quality_sp", "ocr_chk",
-                      "ocr_engine_cb", "ocr_lang_cb", "ocr_txt_chk", "folder_edit", "pattern_edit", "autosave_chk",
-                      "prod_chk", "prod_sp")
+                      "ocr_engine_cb", "ocr_lang_cb", "ocr_txt_chk", "ocr_md_chk", "folder_edit", "pattern_edit", "autosave_chk",
+                      "prod_chk", "prod_sp", "book_series_chk")
 
     def _config_get(self):
         """La configuración actual (escaneo, salida, OCR, ajustes, importación) como diccionario JSON."""

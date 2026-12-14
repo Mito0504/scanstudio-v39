@@ -619,6 +619,9 @@ def ocr_engines():
     """Motores OCR instalados en el equipo: [(id, nombre_visible)]."""
     out = []
     tess = find_tesseract()
+    from . import ocr_combo
+    if tess or ocr_combo.windows_languages():
+        out.append(("combinado", "Combinado: todos los modelos instalados (recomendado)"))
     if tess and find_ocrmypdf():
         out.append(("ocrmypdf", "OCRmyPDF + Tesseract (recomendado: endereza y gira páginas)"))
     if tess:
@@ -631,10 +634,16 @@ def ocr_languages():
     langs = [l for l in tesseract_langs(tess) if l != "osd"] if tess else []
     combos = []
     if "spa" in langs and "eng" in langs:
-        combos.append("spa+eng")
+        combos.append("spa+eng")  # (siempre el primero: el español es el idioma predeterminado)
     if "spa_old" in langs and "spa" in langs:
         combos.append("spa_old+spa")  # impresos antiguos: ſ larga, ç, abreviaturas, ortografía histórica
-    return combos + langs
+    for other in ("fra", "deu"):
+        if "spa" in langs and other in langs:
+            combos.append("spa+" + other)
+    if all(l in langs for l in ("spa", "eng", "fra", "deu")):
+        combos.append("spa+eng+fra+deu")
+    order = {"spa": 0, "spa_old": 1, "eng": 2, "fra": 3, "deu": 4}
+    return combos + sorted(langs, key=lambda l: (order.get(l, 9), l))
 
 
 def ocr_description():
@@ -655,12 +664,23 @@ def ocr_description():
             parts.append(f"OCRmyPDF {v}")
         except Exception:
             parts.append("OCRmyPDF")
+    from . import ocr_combo
+    if ocr_combo.rapid_available():
+        parts.append("PaddleOCR PP-OCRv5 (RapidOCR)")
+    win = ocr_combo.windows_languages()
+    if win:
+        parts.append("OCR de Windows (" + ", ".join(win) + ")")
     return " · ".join(parts) if parts else "No se encontró ningún motor OCR."
 
 
 def save_pdf_ocr(path: str, pages, quality: int = 88, progress=None, engine: str = "auto",
-                 lang: str = "", sidecar: bool = False, deskew: bool = False, meta: dict | None = None) -> str:
-    """PDF con capa de texto buscable. engine: auto | ocrmypdf | tesseract.
+                 lang: str = "", sidecar: bool = False, deskew: bool = False, meta: dict | None = None,
+                 results: list | None = None, markdown: bool = False, names: list | None = None) -> str:
+    """PDF con capa de texto buscable. engine: auto | combinado | ocrmypdf | tesseract.
+    results (sólo «combinado»): lista con el resultado ya hecho (o editado) de cada página; se completa con lo
+    reconocido, para conservarlo y poder revisarlo.
+    markdown (uniones finales): escribe además nombre.md con todo el texto, marcando inicio y fin de cada página
+    (names: nombre de cada página, opcional).
     pages: lista de (imagen, ppp) o de bytes ya comprimidos (page_bytes) para no retener los arrays."""
     engines = [e for e, _ in ocr_engines()]
     if not engines:
@@ -671,9 +691,90 @@ def save_pdf_ocr(path: str, pages, quality: int = 88, progress=None, engine: str
     if not lang or any(l not in tesseract_langs(find_tesseract()) for l in lang.split("+")):
         lang = langs[0] if langs else "eng"
     pages = [_as_bytes(p, quality) for p in pages]
-    if engine == "ocrmypdf":
-        return _ocr_ocrmypdf(path, pages, quality, lang, sidecar, progress, deskew, meta)
-    return _ocr_tesseract(path, pages, lang, sidecar, progress, meta)
+    if engine == "combinado":
+        from . import ocr_combo
+        if results is None:
+            results = []
+        ocr_combo.save_pdf(path, pages, quality, progress, lang, sidecar, meta, results)
+        texts = [ocr_combo.reading_text(r) for r in results]
+        label = "combinado (" + ", ".join((next((r for r in results if r), {}) or {}).get("engines", [])) + ")"
+    else:
+        if engine == "ocrmypdf":
+            _ocr_ocrmypdf(path, pages, quality, lang, sidecar, progress, deskew, meta)
+        else:
+            _ocr_tesseract(path, pages, lang, sidecar, progress, meta)
+        texts = pdf_page_texts(path) if markdown else []
+        label = "OCRmyPDF + Tesseract" if engine == "ocrmypdf" else "Tesseract"
+    if markdown:
+        write_markdown(os.path.splitext(path)[0] + ".md", texts, meta=meta, engine=f"{label}, idioma {lang}",
+                       names=names, pdf_name=os.path.basename(path))
+    return path
+
+
+def pdf_page_texts(path):
+    """Texto de cada página de un PDF (capa de texto)."""
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(path)
+    try:
+        return [doc[i].get_textpage().get_text_range().replace("\r\n", "\n") for i in range(len(doc))]
+    finally:
+        doc.close()
+
+
+def _md_paragraphs(text):
+    """Texto de una página → párrafos de Markdown: une las líneas de cada párrafo (y las palabras partidas con
+    guion a final de línea) y escapa lo que Markdown tomaría por formato."""
+    import re
+    from .ocr_combo import dehyphenate
+    out = []
+    for block in re.split(r"\n\s*\n", dehyphenate(text or "").strip()):
+        lines = [l.strip() for l in block.splitlines() if l.strip()]
+        if not lines:
+            continue
+        para = " ".join(lines)  # (las palabras partidas con guion ya vienen unidas)
+        para = re.sub(r"([\\`*_\[\]<>|])", r"\\\1", para)
+        para = re.sub(r"^(#{1,6}\s|>|[-+]\s|\d+[.)]\s|=+$|-{3,}$)", r"\\\1", para)
+        out.append(para)
+    return out
+
+
+def _join_across_pages(texts):
+    """Una palabra partida con guion al final de una página y terminada en la siguiente («hidal-» | «go»): queda
+    completa al final de la página donde empieza (y se quita del principio de la siguiente)."""
+    import re
+    from .ocr_combo import HYPHENS, _continues, join_hyphen
+    out = [t or "" for t in texts]
+    end = re.compile(r"([^\W\d_]+)[%s]\s*$" % HYPHENS)
+    start = re.compile(r"^\s*([^\W\d_]+)([^\w\s]*)[ \t]*\n?")
+    for k in range(len(out) - 1):
+        m1, m2 = end.search(out[k]), start.match(out[k + 1])
+        if m1 and m2 and _continues(m1.group(1), m2.group(1)):
+            out[k] = out[k][:m1.start()] + join_hyphen(m1.group(1), m2.group(1)) + m2.group(2)
+            out[k + 1] = out[k + 1][m2.end():]
+    return out
+
+
+def write_markdown(md_path, texts, meta=None, engine="", names=None, pdf_name=""):
+    """Conglomerado final en Markdown: todo el texto del documento, con el inicio y el fin de cada página
+    marcados (encabezado + comentario de inicio, línea y comentario de fin)."""
+    import datetime as _d
+    title = (meta or {}).get("title") or os.path.splitext(pdf_name or os.path.basename(md_path))[0]
+    n = len(texts)
+    lines = [f"# {title}", "",
+             f"> Texto reconocido (OCR) de **{n} página{'s' if n != 1 else ''}**" +
+             (f" · PDF: `{pdf_name}`" if pdf_name else "") + f" · {_d.date.today().isoformat()}" +
+             (f" · OCR: {engine}" if engine else ""), ""]
+    texts = _join_across_pages(texts)
+    for k, t in enumerate(texts, 1):
+        name = (names or [None] * n)[k - 1] if names and k - 1 < len(names) else None
+        head = f"Página {k} de {n}" + (f" · {name}" if name and name != f"Página {k}" else "")
+        lines += ["---", "", f"<!-- INICIO DE PÁGINA {k} -->", f"## {head}", ""]
+        paras = _md_paragraphs(t)
+        lines += [x for p in paras for x in (p, "")] if paras else ["*(página sin texto reconocido)*", ""]
+        lines += [f"*— Fin de la página {k} —*", f"<!-- FIN DE PÁGINA {k} -->", ""]
+    with open(md_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines))
+    return md_path
 
 
 def _ocr_timeout(n_pages):
