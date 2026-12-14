@@ -62,9 +62,12 @@ def build():
            "--collect-all", "imagecodecs",
            "--collect-all", "pypdfium2", "--collect-all", "pypdfium2_raw",  # importar PDF (incluye pdfium.dll)
            "--collect-submodules", "twain",
+           # comprimir PDF conservando el texto buscable (recomprime sólo las imágenes incrustadas)
+           "--collect-all", "pikepdf",
+           "--hidden-import", "scanstudio.compress", "--hidden-import", "scanstudio.gui.compress_dialog",
            # módulos grandes que la app no usa
            "--exclude-module", "tkinter", "--exclude-module", "matplotlib",
-           "--exclude-module", "ocrmypdf", "--exclude-module", "pikepdf",
+           "--exclude-module", "ocrmypdf",
            "--exclude-module", "PySide6.QtWebEngineCore", "--exclude-module", "PySide6.QtWebEngineWidgets",
            "--exclude-module", "PySide6.Qt3DCore", "--exclude-module", "PySide6.QtQuick",
            "--exclude-module", "PySide6.QtQml", "--exclude-module", "PySide6.QtMultimedia",
