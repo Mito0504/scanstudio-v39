@@ -1,8 +1,8 @@
 """Menú principal: elegir qué hacer (escanear, libro, varias fotos, por partes, en serie, editar, importar,
 convertir)."""
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+                               QSizePolicy, QVBoxLayout, QWidget)
 
 from . import theme
 
@@ -28,7 +28,7 @@ class Tile(QPushButton):
         self.key, self.icon_name = key, icon_name
         self.setObjectName("HomeTile")
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumSize(230, 130)
+        self.setMinimumSize(180, 120)
         self.setMaximumHeight(190)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         lay = QVBoxLayout(self)
@@ -67,16 +67,32 @@ class HomePanel(QWidget):
         sub.setObjectName("HomeSub")
         outer.addWidget(head)
         outer.addWidget(sub)
-        grid = QGridLayout()
-        grid.setSpacing(14)
+        # las fichas se reparten en 4, 3, 2 o 1 columnas según el ancho (nunca obligan a ensanchar la ventana)
+        body = QWidget()
+        body.setObjectName("HomeBody")
+        self.grid = QGridLayout(body)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(14)
         self.tiles = {}
-        for i, (key, title, desc, ico) in enumerate(TILES):
+        for key, title, desc, ico in TILES:
             t = Tile(key, title, desc, ico)
             t.clicked.connect(lambda _=False, k=key: self.chosen.emit(k))
-            grid.addWidget(t, i // 4, i % 4)
             self.tiles[key] = t
-        outer.addLayout(grid)
-        outer.addStretch(1)
+        self._cols = 0
+        self._relayout(4)
+        wrap = QWidget()
+        wrap.setObjectName("HomeBody")
+        wl = QVBoxLayout(wrap)
+        wl.setContentsMargins(0, 0, 0, 0)
+        wl.addWidget(body)
+        wl.addStretch(1)
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("HomeScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setWidget(wrap)
+        outer.addWidget(self.scroll, 1)
         foot = QHBoxLayout()
         self.show_chk = QCheckBox("Mostrar este menú al abrir ScanStudio")
         self.show_chk.setChecked(True)
@@ -87,11 +103,28 @@ class HomePanel(QWidget):
         foot.addWidget(self.ws_btn)
         outer.addLayout(foot)
 
+    def _relayout(self, cols):
+        if cols == self._cols:
+            return
+        self._cols = cols
+        for t in self.tiles.values():
+            self.grid.removeWidget(t)
+        for i, t in enumerate(self.tiles.values()):
+            self.grid.addWidget(t, i // cols, i % cols)
+        for c in range(4):
+            self.grid.setColumnStretch(c, 1 if c < cols else 0)
+
+    def resizeEvent(self, e):
+        m = self.layout().contentsMargins()
+        avail = self.width() - m.left() - m.right()
+        self._relayout(max(1, min(4, (avail + 14) // (250 + 14))))
+        super().resizeEvent(e)
+
     def apply_theme(self, t):
         for tile in self.tiles.values():
             tile.ico.setPixmap(theme.icon(tile.icon_name, t["accent"], 30).pixmap(QSize(30, 30)))
         self.setStyleSheet(f"""
-            #Home {{ background: {t['window']}; }}
+            #Home, #HomeBody, #HomeScroll {{ background: {t['window']}; }}
             #HomeHead {{ font-size: 26px; font-weight: 700; color: {t['text']}; }}
             #HomeSub {{ font-size: 15px; color: {t['secondary']}; margin-bottom: 6px; }}
             #HomeTile {{ background: {t['card']}; border: 1px solid {t['separator']}; border-radius: 14px;

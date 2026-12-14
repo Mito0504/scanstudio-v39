@@ -430,6 +430,10 @@ def split_quads(g, img=None):
         halves = [np.array([q[0], q[1], B, A]), np.array([A, B, q[2], q[3]])]
     if img is not None and g.get("fit", True):
         halves = _fit_pages(img, halves)
+        halves = [refine_page_quad(img, hq, spine=(A, B)) for hq in halves]
+        ln = _spine_between_colors(img, halves, A, B)
+        if ln is not None:  # páginas de distinto color: el lomo exacto es donde cambia el color
+            halves = [_replace_side(hq, ln[0], ln[1], A, B) for hq in halves]
     return [[[float(x), float(y)] for x, y in hq] for hq in halves]
 
 
@@ -451,6 +455,290 @@ def _fit_pages(img, halves):
         ra = cv2.contourArea((r * [w, h]).astype(np.float32)) if r is not None else 0.0
         out.append(r if r is not None and 0.55 * ha <= ra <= 1.02 * ha else np.asarray(hq))
     return out
+
+
+def _line_through(p, q):
+    return np.cross([p[0], p[1], 1.0], [q[0], q[1], 1.0])
+
+
+def _chroma_features(bgr):
+    """Cromaticidad (proporción B:G:R, ×100) e intensidad. Una sombra multiplica los tres canales por igual:
+    cambia la intensidad pero no la cromaticidad; otra hoja, la tapa o la cama sí la cambian."""
+    f = cv2.GaussianBlur(bgr, (0, 0), 1.2).astype(np.float32) + 1.0
+    s_ = f.sum(axis=2)
+    return np.dstack([100.0 * f[..., 2] / s_, 100.0 * f[..., 1] / s_]), s_ / 3.0
+
+
+def _spine_between_colors(img, halves, A, B, frac=0.08, bins=48):
+    """Lomo entre dos páginas de distinto color: la recta que mejor separa los píxeles «como la página 1» de
+    los «como la página 2» (cromaticidad, que no cambia con la sombra del lomo). Devuelve la recta como dos
+    puntos normalizados (P, Q) o None si las páginas son del mismo color o no hay una separación clara."""
+    small = _small_bgr(img, 2400)
+    sh, sw = small.shape[:2]
+    S = np.float32([sw - 1, sh - 1])
+    a, b = np.float32(A) * S, np.float32(B) * S
+    L = float(np.linalg.norm(b - a))
+    if L < 50:
+        return None
+    d = (b - a) / L
+    n = np.float32([-d[1], d[0]])
+    # lado de cada página respecto de la línea
+    c0 = np.asarray(halves[0], np.float32).mean(0) * S
+    if float(np.dot(c0 - a, n)) > 0:
+        n = -n  # n apunta de la página 0 hacia la página 1
+    page_h = min(float(np.linalg.norm((np.asarray(h, np.float32).mean(0) * S) - a)) for h in halves)
+    H = max(12, int(frac * 2 * page_h))
+    Lw = int(round(L))
+    src = np.float32([a - n * H, b - n * H, b + n * H, a + n * H])
+    dst = np.float32([[0, 0], [Lw - 1, 0], [Lw - 1, 2 * H - 1], [0, 2 * H - 1]])
+    M = cv2.getPerspectiveTransform(src, dst)
+    strip = cv2.warpPerspective(small, M, (Lw, 2 * H), flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE)
+    chrom, inten = _chroma_features(strip)
+    # filas 0..2H: página 0 arriba, página 1 abajo; color de cada una lejos del lomo
+    r = max(3, int(0.3 * H))
+    u0, u1 = int(0.05 * Lw), int(0.95 * Lw)
+    ca = np.median(chrom[:r, u0:u1].reshape(-1, 2), axis=0)
+    cb = np.median(chrom[-r:, u0:u1].reshape(-1, 2), axis=0)
+    sep = float(np.linalg.norm(ca - cb))
+    spread = float(np.median(np.linalg.norm(chrom[:r, u0:u1].reshape(-1, 2) - ca, axis=1)))
+    if sep < max(3.0, 4.0 * spread):
+        return None  # mismo color: el pliegue lo resuelve el ajuste de cada página
+    da = np.linalg.norm(chrom - ca, axis=2)
+    db = np.linalg.norm(chrom - cb, axis=2)
+    like_b = (db < da).astype(np.float32)
+    valid = (inten > 0.25 * float(np.median(inten))) & (np.minimum(da, db) < 0.75 * sep)  # sin negros ni intrusos
+    edges = np.linspace(u0, u1, bins + 1).astype(int)
+    xs, ys = [], []
+    for i in range(bins):
+        x0, x1 = edges[i], max(edges[i] + 1, edges[i + 1])
+        vb = (like_b[:, x0:x1] * valid[:, x0:x1]).sum(1)
+        va = ((1 - like_b[:, x0:x1]) * valid[:, x0:x1]).sum(1)
+        if (va + vb).sum() < 0.3 * (x1 - x0) * 2 * H:
+            continue
+        # fila que minimiza los mal clasificados: «como 1» debajo + «como 0» encima
+        cost = np.concatenate([[0.0], np.cumsum(vb)]) + (va.sum() - np.concatenate([[0.0], np.cumsum(va)]))
+        y = int(np.argmin(cost))
+        if r <= y <= 2 * H - r:
+            xs.append((x0 + x1) / 2.0)
+            ys.append(float(y))
+    res = _robust_line(xs, ys, Lw, bins, max_slope=0.05)
+    if res is None:
+        return None
+    a_, b_, _ = res
+    pts = np.float32([[0, a_], [Lw - 1, a_ + b_ * (Lw - 1)]]).reshape(-1, 1, 2)
+    P, Q = cv2.perspectiveTransform(pts, np.linalg.inv(M)).reshape(-1, 2) / S
+    return P, Q
+
+
+def _replace_side(q, P, Q, A, B):
+    """Sustituye el lado del cuadrilátero q más cercano a la línea AB por la recta PQ (normalizados)."""
+    q = np.asarray(q, np.float64)
+    A, B = np.asarray(A, float), np.asarray(B, float)
+    nrm = np.array([B[1] - A[1], A[0] - B[0]])
+    nrm /= max(1e-9, np.linalg.norm(nrm))
+    k = int(np.argmin([abs(np.dot((q[i] + q[(i + 1) % 4]) / 2 - A, nrm)) for i in range(4)]))
+    new = _line_through(P, Q)
+    prev = _line_through(q[(k - 1) % 4], q[k])
+    nxt = _line_through(q[(k + 1) % 4], q[(k + 2) % 4])
+    out = q.copy()
+    for idx, other in ((k, prev), ((k + 1) % 4, nxt)):
+        x = np.cross(new, other)
+        if abs(x[2]) < 1e-12:
+            return np.asarray(q, np.float32)
+        out[idx] = (x[0] / x[2], x[1] / x[2])
+    if not cv2.isContourConvex(out.astype(np.float32).reshape(-1, 1, 2)):
+        return np.asarray(q, np.float32)
+    return np.clip(out, 0, 1).astype(np.float32)
+
+
+def _robust_line(xs, ys, w, bins, max_slope=0.08):
+    """Recta y = a + b·x por los puntos (RANSAC determinista + mínimos cuadrados). None si no hay consenso."""
+    xs, ys = np.asarray(xs, float), np.asarray(ys, float)
+    n = len(xs)
+    if n < 0.35 * bins:
+        return None
+    tol = max(1.5, 0.003 * w)
+    best_in = None
+    for i in range(n):
+        for j in range(i + 1, n, max(1, n // 16)):
+            if xs[j] == xs[i]:
+                continue
+            b = (ys[j] - ys[i]) / (xs[j] - xs[i])
+            if abs(b) > max_slope:
+                continue
+            a = ys[i] - b * xs[i]
+            inl = np.abs(ys - (a + b * xs)) <= tol
+            if best_in is None or inl.sum() > best_in.sum():
+                best_in = inl
+    if best_in is None or best_in.sum() < max(0.5 * n, 0.3 * bins):
+        return None
+    b, a = np.polyfit(xs[best_in], ys[best_in], 1)
+    return float(a), float(b), best_in
+
+
+def _fold_line(inten, m, bins=48):
+    """Lomo entre dos hojas del mismo papel: la línea más oscura del pliegue cerca del borde actual (fila m).
+    Devuelve (a, b) o None si no hay un valle claro."""
+    h, w = inten.shape
+    band = inten[:min(h, 2 * m + 1)]
+    sm = cv2.GaussianBlur(band, (0, 0), 1.5)
+    edges = np.linspace(int(0.04 * w), int(0.96 * w), bins + 1).astype(int)
+    xs, ys = [], []
+    for i in range(bins):
+        x0, x1 = edges[i], max(edges[i] + 1, edges[i + 1])
+        prof = sm[:, x0:x1].mean(axis=1)
+        j = int(np.argmin(prof))
+        if 2 <= j <= len(prof) - 3 and prof[j] < 0.85 * float(np.median(prof)):
+            xs.append((x0 + x1) / 2.0)
+            ys.append(float(j))
+    r = _robust_line(xs, ys, w, bins)
+    return None if r is None else r[:2]
+
+
+def _edge_depth(chrom, inten, m, depth, bins=48, lum=(0.3, 1.3), sharp_check=True, ref_beyond=True):
+    """Borde «de arriba» de una página en una vista rectificada y AMPLIADA: el borde actual está en la fila m
+    y por encima hay m filas de lo que rodea a la página. Para cada tramo busca, desde fuera, la primera fila
+    desde la que todo es papel de esta página (mismo tono que más adentro; la luz puede variar: sombras). Ajusta
+    una recta (puede estar inclinada) descartando puntos sueltos. Devuelve (a, b) con y = a + b·x, o None si
+    no hay un borde claro (p. ej. al lado hay otra hoja del mismo papel): entonces se deja el borde actual."""
+    h, w = inten.shape
+    D = max(m + 8, min(h - 8, int(depth)))
+    k = max(3, int(0.006 * h))
+    m0, m1 = int(0.04 * w), int(0.96 * w)
+    edges = np.linspace(m0, m1, bins + 1).astype(int)
+    xs, ys, thrs = [], [], []
+    for i in range(bins):
+        x0, x1 = edges[i], max(edges[i] + 1, edges[i + 1])
+        c = chrom[:D + k, x0:x1]
+        it = inten[:D + k, x0:x1]
+        lo = m + int(0.5 * (D - m))
+        # color del papel: justo después de la zona de búsqueda (así no lo contamina una franja por recortar)
+        r0, r1 = (lo, min(h, D + max(8, int(0.8 * (D - m))))) if ref_beyond else (lo, D + k)
+        ic, ii = chrom[r0:r1, x0:x1].reshape(-1, 2), inten[r0:r1, x0:x1].ravel()
+        bright = ii >= np.percentile(ii, 40)  # papel, no tinta
+        if bright.sum() < 10:
+            continue
+        cref = np.median(ic[bright], axis=0)
+        iref = float(np.median(ii[bright]))
+        spread = float(np.median(np.linalg.norm(ic[bright] - cref, axis=1)))
+        thr = max(1.6, 3.0 * spread)
+        ratio = it / max(1.0, iref)
+        paperish = (np.linalg.norm(c - cref, axis=2) < thr) & (ratio > lum[0]) & (ratio < lum[1])
+        # el mayor salto «fuera → papel» (ventana arriba frente a ventana abajo): resiste textura y manchas
+        f = paperish.mean(axis=1)
+        cs_ = np.concatenate([[0.0], np.cumsum(f)])
+        W = max(3, k)
+        yv = np.arange(1, D)
+        above = (cs_[yv] - cs_[np.maximum(0, yv - W)]) / np.minimum(yv, W)
+        below = (cs_[np.minimum(len(f), yv + W)] - cs_[yv]) / np.maximum(1, np.minimum(len(f), yv + W) - yv)
+        score = below - above
+        # candidatos: saltos claros a papel; vale el más exterior tras el cual TODO es papel hasta el interior
+        # (si después viene la tapa u otra franja, ése no era el borde de la página)
+        rows_ok = f > 0.5
+        cand = np.flatnonzero((score > 0.4) & (below > 0.7))
+        if cand.size:
+            # máximos locales: un salto ocupa varias filas seguidas
+            groups = np.split(cand, np.flatnonzero(np.diff(cand) > 1) + 1)
+            for grp in groups:
+                y = int(yv[grp[np.argmax(score[grp])]])
+                if y >= lo or rows_ok[y:lo].mean() >= 0.85:
+                    xs.append((x0 + x1) / 2.0)
+                    ys.append(float(y))
+                    thrs.append(thr)
+                    break
+    res = _robust_line(xs, ys, w, bins)
+    if res is None:
+        return None
+    a, b, best_in = res
+    xs = np.asarray(xs, float)
+    # ¿es un borde de verdad? cambio brusco de tono o de luz justo en la recta (la sombra del lomo es gradual)
+    sharp = 0
+    tot = 0
+    thr_m = float(np.median(thrs))
+    for x in xs[best_in]:
+        xi = int(x)
+        y = int(round(a + b * x))
+        if y < 4 or y + 5 > h:
+            continue
+        sl = slice(max(0, xi - 3), xi + 4)
+        co, ci = chrom[y - 4:y - 1, sl].reshape(-1, 2).mean(0), chrom[y + 2:y + 5, sl].reshape(-1, 2).mean(0)
+        io, ii = float(inten[y - 4:y - 1, sl].mean()), float(inten[y + 2:y + 5, sl].mean())
+        tot += 1
+        sharp += np.linalg.norm(co - ci) > 1.5 * thr_m or abs(io - ii) > 0.2 * max(ii, 1.0)
+    if sharp_check and tot and sharp < 0.5 * tot:
+        return None
+    return float(a), float(b)
+
+
+def refine_page_quad(img, q, side=1400, margin=0.04, spine=None):
+    """Ajuste fino de los 4 bordes de una página: busca el borde real a ambos lados del actual (puede recortar
+    o ampliar), aunque el cambio de hoja esté inclinado o haya sombra del lomo. Quita la franja de la otra hoja,
+    la tapa y las bandas oscuras de fuera de la cama. Devuelve el cuadrilátero normalizado (TL, TR, BR, BL);
+    el mismo si no hay nada claro. spine: (A, B) normalizados, la línea del lomo: en ese lado la luz puede
+    cambiar mucho (sombra del lomo); en los demás sólo un poco (borde algo curvado)."""
+    q = np.asarray(q, np.float32)
+    small = _small_bgr(img, 2400)
+    sh, sw = small.shape[:2]
+    src = q * np.float32([sw - 1, sh - 1])
+    wt = (np.linalg.norm(src[1] - src[0]) + np.linalg.norm(src[2] - src[3])) / 2
+    ht = (np.linalg.norm(src[3] - src[0]) + np.linalg.norm(src[2] - src[1])) / 2
+    if wt < 40 or ht < 40:
+        return q
+    sc = min(1.0, side / max(wt, ht))
+    rw, rh = max(40, int(round(wt * sc))), max(40, int(round(ht * sc)))
+    mx, my = max(4, int(margin * rw)), max(4, int(margin * rh))
+    RW, RH = rw + 2 * mx, rh + 2 * my
+    dst = np.float32([[mx, my], [mx + rw - 1, my], [mx + rw - 1, my + rh - 1], [mx, my + rh - 1]])
+    M = cv2.getPerspectiveTransform(src, dst)
+    rect = cv2.warpPerspective(small, M, (RW, RH), flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE)
+    chrom, inten = _chroma_features(rect)
+    # cada lado se mide como «borde de arriba» de la vista girada; backs[k] vuelve a la rectificada
+    backs = {0: lambda x, y: (x, y),                    # arriba
+             1: lambda x, y: (RW - 1 - y, x),           # derecha
+             2: lambda x, y: (RW - 1 - x, RH - 1 - y),  # abajo
+             3: lambda x, y: (y, RH - 1 - x)}           # izquierda
+    border = {0: ((0, my), (RW - 1, my)), 1: ((mx + rw - 1, 0), (mx + rw - 1, RH - 1)),
+              2: ((0, my + rh - 1), (RW - 1, my + rh - 1)), 3: ((mx, 0), (mx, RH - 1))}
+    spine_k = None
+    if spine is not None:  # lado más cercano a la línea del lomo (k: 0 arriba, 1 derecha, 2 abajo, 3 izquierda)
+        A_, B_ = (np.float32(p_) * np.float32([sw - 1, sh - 1]) for p_ in spine)
+        n_ = np.float32([B_[1] - A_[1], A_[0] - B_[0]])
+        n_ /= max(1e-6, float(np.linalg.norm(n_)))
+        mids = [(src[0] + src[1]) / 2, (src[1] + src[2]) / 2, (src[2] + src[3]) / 2, (src[3] + src[0]) / 2]
+        spine_k = int(np.argmin([abs(float(np.dot(mp - A_, n_))) for mp in mids]))
+    L_ = {}
+    for k in range(4):
+        m = my if k in (0, 2) else mx
+        inner = rh if k in (0, 2) else rw
+        cv_ = np.ascontiguousarray(np.rot90(chrom, k))
+        iv = np.ascontiguousarray(np.rot90(inten, k))
+        at_spine = k == spine_k
+        # el borde ya está cerca: no se recorta más de un 5 % de la página
+        e = _edge_depth(cv_, iv, m, m + 0.05 * inner,
+                        lum=(0.3, 1.3) if at_spine else (0.6, 1.25), sharp_check=at_spine,
+                        ref_beyond=not at_spine)
+        if e is not None and not at_spine and abs(e[1]) > 0.035:  # más inclinado que la página: no es su borde
+            e = None
+        if e is None and at_spine:  # dos hojas del mismo papel: el fondo del pliegue
+            e = _fold_line(iv, m)
+        if e is None:
+            L_[k] = _line_through(*border[k])
+        else:
+            a_, b_ = e
+            vw = iv.shape[1]
+            L_[k] = _line_through(backs[k](0.0, a_), backs[k](vw - 1.0, a_ + b_ * (vw - 1.0)))
+    corners = []
+    for t, u in ((0, 3), (0, 1), (2, 1), (2, 3)):  # TL, TR, BR, BL
+        x = np.cross(L_[t], L_[u])
+        if abs(x[2]) < 1e-9:
+            return q
+        corners.append((x[0] / x[2], x[1] / x[2]))
+    corners = np.float32(corners)
+    area = cv2.contourArea(corners)
+    if not cv2.isContourConvex(corners.reshape(-1, 1, 2)) or not 0.75 * rw * rh <= area <= 1.2 * rw * rh:
+        return q
+    pts = cv2.perspectiveTransform(corners.reshape(-1, 1, 2), np.linalg.inv(M)).reshape(-1, 2)
+    return np.clip(pts / np.float32([sw - 1, sh - 1]), 0.0, 1.0).astype(np.float32)
 
 
 def split_spread_q(img: np.ndarray, g=None):

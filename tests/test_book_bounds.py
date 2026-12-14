@@ -100,8 +100,38 @@ def main():
     g = restore.find_gutter(tight)
     q = restore.g_quad(g)
     check(q.min() < 0.02 and q.max() > 0.98, f"escaneo ya recortado al libro: se conserva entero {np.round(q, 2).tolist()}")
+    slanted_spine_and_cover()
     print("\nFALLOS:", FAILS)
     return FAILS
+
+
+def slanted_spine_and_cover():
+    """Ajuste fino: el cambio de hoja está INCLINADO respecto del libro (guarda roja junto a página crema) y bajo
+    la página roja asoma la tapa (naranja, casi del mismo tono). Cada página debe recortarse por su borde real."""
+    rng = np.random.default_rng(3)
+    H, W = 1900, 1400
+    img = bed(H, W)
+    x0, x1, y0, y1 = 100, 1300, 100, 1780
+    yb = lambda x: 950 + 0.025 * (x - x0)  # noqa: E731 - cambio de hoja inclinado
+    yy, xx = np.mgrid[0:H, 0:W]
+    book = (xx >= x0) & (xx < x1) & (yy >= y0) & (yy < y1)
+    cover = (xx >= x0 - 14) & (xx < x1 + 14) & (yy >= y0 - 14) & (yy < y1 + 22)
+    ring = cv2.dilate(cover.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool) & ~cover
+    img[ring] = (img[ring] * 0.6).astype(np.uint8)
+    img[cover] = (40, 110, 235)  # tapa naranja
+    top = book & (yy < yb(xx))
+    img[top] = (200, 222, 232)
+    img[book & ~top] = (75, 70, 205)  # guarda roja
+    img = np.clip(img.astype(np.int16) + rng.integers(-6, 7, img.shape), 0, 255).astype(np.uint8)
+    for y in range(180, 880, 40):  # renglones en la página crema
+        cv2.line(img, (250, y), (1150, y), (50, 50, 50), 3)
+    _, g, qs = restore.split_spread_q(img)
+    truth = [np.float32([[x0, y0], [x1, y0], [x1, yb(x1)], [x0, yb(x0)]]),
+             np.float32([[x0, yb(x0)], [x1, yb(x1)], [x1, y1], [x0, y1]])]
+    for name, t in zip(("crema (arriba)", "roja (abajo)"), truth):
+        q = min(qs, key=lambda q: np.abs(np.asarray(q) * [W - 1, H - 1] - t).max())
+        err = float(np.abs(np.asarray(q) * [W - 1, H - 1] - t).max())
+        check(err <= 6.0, f"lomo inclinado y tapa: página {name}, esquinas a {err:.1f} px (≤ 6)")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ FORMAT_NAMES = {
     "jpg": "JPEG (compartir, ligero)",
     "webp": "WebP (web, muy ligero)",
     "jp2": "JPEG 2000 (sin pérdida, archivo)",
-    "jxl": "JPEG XL (moderno: muy ligero, 16 bits; calidad 100 = sin pérdida)",
+    "jxl": "JPEG XL (moderno, muy ligero)",
     "pdf": "PDF (documentos, con OCR opcional)",
 }
 

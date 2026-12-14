@@ -754,6 +754,8 @@ class MainWindow(QMainWindow):
         self.format_checks = {}
         for k, n in export.FORMAT_NAMES.items():
             cb = QCheckBox(n)
+            if k == "jxl":
+                cb.setToolTip("JPEG XL: muy ligero y admite 16 bits; con calidad 100 no pierde nada.")
             self.format_checks[k] = cb
             fl.addWidget(cb)
         fl.addWidget(secondary("Cada página se guarda en todos los formatos marcados, con el mismo nombre."))
@@ -1971,6 +1973,10 @@ class MainWindow(QMainWindow):
         self._hide_suggestion()
         if not self.suggest_chk.isChecked() or page.crop_dismissed or page.source == "stitch":
             return
+        o = page.origin or {}
+        q = o.get("quad")
+        if o.get("spread") or (q is not None and not np.allclose(np.asarray(q, float), FULL_QUAD, atol=1e-3)):
+            return  # ya recortada a su borde (página de un libro o recorte automático): el marco impreso no es foto
         if page.crop_quads is None:
             page.crop_quads = processing.find_photos(page.small)
         if not self._meaningful(page.crop_quads):
@@ -3909,8 +3915,30 @@ class MainWindow(QMainWindow):
             "</ul>"))
 
 
+class _SideScroll(QScrollArea):
+    """Panel lateral con desplazamiento vertical que nunca queda más estrecho que su contenido (sin barra
+    horizontal, lo que no cupiera quedaría cortado): si falta sitio, cede la zona central."""
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        w = self.widget()
+        if w is None:
+            return hint
+        need = w.minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width() + 2
+        return QSize(max(hint.width(), need), hint.height())
+
+
 def _scroll(w):
-    sa = QScrollArea()
+    # las listas desplegables no exigen el ancho de su opción más larga (se ven enteras al abrirlas)
+    for cb in w.findChildren(QComboBox):
+        cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(12)
+    # las casillas con texto largo no se pueden partir solas: la explicación entre paréntesis, en otra línea
+    for chk in w.findChildren(QCheckBox):
+        t = chk.text()
+        if len(t) > 38 and " (" in t and "\n" not in t:
+            chk.setText(t.replace(" (", "\n(", 1))
+    sa = _SideScroll()
     sa.setObjectName("SidebarScroll")
     sa.setWidget(w)
     sa.setWidgetResizable(True)
