@@ -72,6 +72,7 @@ def build():
            "--hidden-import", "pyclipper", "--hidden-import", "shapely", "--hidden-import", "colorlog",
            # imágenes dentro de las páginas (PP-DocLayoutV3 con RapidLayout), biblioteca, galería y rostros
            "--collect-all", "rapid_layout",
+           "--collect-all", "py7zr",  # exportar en 7z
            "--hidden-import", "scanstudio.figures", "--hidden-import", "scanstudio.catalog",
            "--hidden-import", "scanstudio.faces", "--hidden-import", "scanstudio.gui.library_window",
            "--hidden-import", "scanstudio.gui.figures_dialog", "--hidden-import", "scanstudio.gui.book_dialog",

@@ -53,6 +53,10 @@ _SYM = {
     "search": '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/>',
     "more": '<circle cx="6" cy="12" r="1.2" fill="{c}"/><circle cx="12" cy="12" r="1.2" fill="{c}"/>'
             '<circle cx="18" cy="12" r="1.2" fill="{c}"/>',
+    "shield": '<path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V6z"/><path d="M9 12l2.2 2.2L15.5 '
+              '10"/>',
+    "archive": '<rect x="3" y="4" width="18" height="4.5" rx="1.2"/><path d="M4.5 8.5V19a1.5 1.5 0 0 0 1.5 1.5h12A1.5 '
+               '1.5 0 0 0 19.5 19V8.5M10 12.5h4"/>',
     "export": '<path d="M12 15V3.5M7.5 8L12 3.5 16.5 8"/><path d="M5 11.5V19a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 '
               '19 19v-7.5"/>',
 }
@@ -435,6 +439,7 @@ class LibraryWindow(QMainWindow):
         entry(s, "Fechas", "calendar", {"kind": "albums", "title": "Fechas", "what": "years"})
         entry(s, "Medios", "medium", {"kind": "albums", "title": "Medios", "what": "mediums"})
         entry(s, "Categorías", "tag", {"kind": "albums", "title": "Categorías", "what": "categories"})
+        entry(s, "Estado y custodia", "shield", {"kind": "albums", "title": "Estado y custodia", "what": "statuses"})
         s = section("Biblioteca")
         entry(s, "Libros", "book", {"kind": "books", "title": "Libros"})
         s = section("Carpetas")
@@ -450,6 +455,7 @@ class LibraryWindow(QMainWindow):
         s.addChild(nf)
         s = section("Utilidades")
         entry(s, "Posibles repetidas", "dup", {"kind": "action", "do": "duplicates"})
+        entry(s, "Exportar todo (7z)…", "archive", {"kind": "action", "do": "export_all"})
         sb.expandAll()
         if sel:
             self._select_side(sel)
@@ -462,6 +468,7 @@ class LibraryWindow(QMainWindow):
             if d and d.get("kind") != "action" and all(
                     d.get(k) == view.get(k) for k in ("kind", "what", "folder", "favorites", "recent", "person",
                                                       "medium", "category", "place", "year", "book", "search",
+                                                      "status",
                                                       "view", "prefix")):
                 self.sidebar.blockSignals(True)
                 self.sidebar.setCurrentItem(it)
@@ -475,7 +482,8 @@ class LibraryWindow(QMainWindow):
         if not v:
             return
         if v["kind"] == "action":
-            {"new_folder": lambda: self.new_folder(None), "duplicates": self.review_links}[v["do"]]()
+            {"new_folder": lambda: self.new_folder(None), "duplicates": self.review_links,
+             "export_all": lambda: self.export_7z(None)}[v["do"]]()
             return
         self.history.clear()
         self.search.blockSignals(True)
@@ -624,6 +632,33 @@ class LibraryWindow(QMainWindow):
         self.tasks.run(C.import_files, paths, o["folder"], o["copy"], o["categories"], o["meta"], on_done=done,
                        on_error=lambda m: QMessageBox.warning(self, APP, m), on_progress=lambda m, f: self.status(m))
 
+    def export_7z(self, ids=None):
+        """Todo (o las imágenes elegidas) en un .7z, con el catálogo, los libros y la línea de custodia."""
+        import datetime
+        name = f"ScanStudio {'galería completa' if ids is None else f'{len(ids)} imágenes'} " \
+               f"{datetime.date.today().isoformat()}.7z"
+        path, _ = QFileDialog.getSaveFileName(self, "Exportar en 7z", os.path.join(os.path.expanduser("~"),
+                                                                                   "Documents", name), "7-Zip (*.7z)")
+        if not path:
+            return
+        if not path.lower().endswith(".7z"):
+            path += ".7z"
+
+        def done(res):
+            self.status("")
+            box = QMessageBox(self)
+            box.setWindowTitle(APP)
+            box.setText(f"Exportado: {res['images']} imagen(es) y {res['books']} libro(s), con el catálogo "
+                        f"(CSV y JSON), los datos y la línea de custodia.\n\n{res['path']}")
+            show = box.addButton("Mostrar en carpeta", QMessageBox.ActionRole)
+            box.addButton(QMessageBox.Ok)
+            box.exec()
+            if box.clickedButton() is show:
+                _open(os.path.dirname(res["path"]))
+        self.status("Preparando la exportación…")
+        self.tasks.run(C.export_7z, path, ids, on_done=done, on_error=lambda m: QMessageBox.warning(self, APP, m),
+                       on_progress=lambda m, f: self.status(f"{m} {int(f * 100)} %" if f >= 0 else m))
+
     def review_links(self):
         self.status("Buscando imágenes repetidas…")
 
@@ -770,7 +805,7 @@ class GridPage(QWidget):
         rows = C.search_images(v.get("search", ""), folder_id=v.get("folder"), category=v.get("category"),
                                person=v.get("person"), book=v.get("book"), place=v.get("place"), year=v.get("year"),
                                favorites=v.get("favorites", False), medium=v.get("medium"), view=v.get("view"),
-                               recent=v.get("recent", False),
+                               recent=v.get("recent", False), status=v.get("status"),
                                only_primary=not v.get("versions", False))
         if v.get("year"):
             rows.sort(key=lambda r: r["meta"].get("date", ""))
@@ -807,8 +842,19 @@ class GridPage(QWidget):
         if v.get("book"):
             bid = v["book"]
             h.add(_btn("Ver el libro", slot=lambda: self.win.open_book(bid)))
-        h.add(_btn("Exportar…", slot=self.export_selection, icon=sym("export"),
-                   tip="Copia las imágenes seleccionadas (o todas) a otra carpeta"))
+        exp = QToolButton()
+        exp.setObjectName("pill")
+        exp.setText("Exportar")
+        exp.setIcon(sym("export"))
+        exp.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        exp.setPopupMode(QToolButton.InstantPopup)
+        exp.setToolTip("Las seleccionadas (o, si no hay selección, todas las de esta vista)")
+        em = QMenu(exp)
+        em.addAction("Copiar a una carpeta…", self.export_selection)
+        em.addAction("Comprimir en 7z (con datos y custodia)…", lambda: self.win.export_7z(self._selected()
+                                                                                          or self.ids))
+        exp.setMenu(em)
+        h.add(exp)
 
     def _banner(self, v):
         self.banner.hide()
@@ -921,7 +967,12 @@ class GridPage(QWidget):
         if len(ids) >= 2:
             m.addAction(f"Son la misma imagen: enlazar {len(ids)} versiones", lambda: self._link(ids))
         m.addAction("Editar datos de las seleccionadas…", lambda: self._bulk(ids))
-        m.addAction("Exportar…", self.export_selection)
+        st = m.addMenu("Estado")
+        for x in C.STATUSES:
+            st.addAction(x, lambda x=x: self._set_field(ids, "status", x))
+        m.addAction("Anotar un movimiento de custodia…", lambda: self._custody(ids))
+        m.addAction("Exportar a una carpeta…", self.export_selection)
+        m.addAction("Comprimir en 7z…", lambda: self.win.export_7z(ids))
         m.addSeparator()
         m.addAction("Quitar de la galería (no borra archivos)", lambda: self._remove(ids))
         m.exec(self.grid.viewport().mapToGlobal(pos))
@@ -935,7 +986,17 @@ class GridPage(QWidget):
         for i in ids:
             r = C.image(i)
             C.update_image(i, meta=dict(r["meta"], **{key: val}, lat=r.get("lat") or "", lon=r.get("lon") or ""))
-        self.win.status(f"Medio: {val} ({len(ids)} imagen(es)).")
+        self.win.status(f"{'Estado' if key == 'status' else 'Medio'}: {val} ({len(ids)} imagen(es)).")
+        self.show_view(self.view)
+
+    def _custody(self, ids):
+        dlg = CustodyEventDialog(self, len(ids))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        e = dlg.values()
+        for i in ids:
+            C.add_custody("img", i, **e)
+        self.win.status(f"Movimiento anotado en {len(ids)} imagen(es).")
         self.show_view(self.view)
 
     def _add_cat(self, ids, cat):
@@ -1068,6 +1129,12 @@ class AlbumsPage(QWidget):
                 items.append((f"Vista: {vname}", f"{n}", C.cover_for(view=vname),
                               {"kind": "grid", "title": vname, "view": vname}))
             hint = "Escriba el lugar de cada imagen de lo general a lo particular: «País, Provincia, Ciudad»."
+        elif what == "statuses":
+            order = {x: k for k, x in enumerate(C.STATUSES)}
+            for st, (n, code) in sorted(C.statuses().items(), key=lambda x: order.get(x[0], 99)):
+                items.append((st, f"{n}", code, {"kind": "grid", "title": st, "status": st}))
+            hint = ("Indique dónde está el original y en qué estado (en custodia, en préstamo, perdido…) en los datos "
+                    "de cada imagen (ⓘ), o anote sus movimientos en la «Línea de custodia».")
         elif what == "years":
             for y, n in sorted(C.years().items()):
                 items.append((y, f"{n}", C.cover_for(year=y), {"kind": "grid", "title": y, "year": y}))
@@ -1330,8 +1397,9 @@ class BookPage(QWidget):
         self.b_md = _btn("Ver transcripción", slot=self._md)
         self.b_pdf = _btn("Abrir el PDF", slot=lambda: _open(self.b["pdf"]))
         self.b_edit = _btn("Editar datos…", slot=self._edit)
+        self.b_cust = _btn("Propiedad y custodia…", slot=self._custody)
         self.b_dir = _btn("Mostrar en carpeta", slot=lambda: _open(os.path.dirname(self.b["pdf"])))
-        for b in (self.b_img, self.b_md, self.b_pdf, self.b_edit, self.b_dir):
+        for b in (self.b_img, self.b_md, self.b_pdf, self.b_edit, self.b_cust, self.b_dir):
             row.addWidget(b)
         row.addStretch(1)
         col.addLayout(row)
@@ -1355,7 +1423,9 @@ class BookPage(QWidget):
         self.title.setText(b["title"] or "(sin título)")
         self.author.setText(b["author"] or "")
         rows = [("Editorial", b["publisher"]), ("Fecha", b["date"]), ("Dimensiones", b["dimensions"]),
-                ("Páginas", b["pages"]), ("Código", b["code"]), ("Archivo", b["pdf"])]
+                ("Páginas", b["pages"]), ("Código", b["code"])]
+        rows += [(lbl, b["meta"].get(k)) for k, lbl in C.CUSTODY_FIELDS]
+        rows.append(("Archivo", b["pdf"]))
         self.info.setText("<br>".join(f"<b>{k}:</b> {val}" for k, val in rows if val not in (None, "", 0)))
         self.b_md.setEnabled(bool(b.get("md") and os.path.isfile(b["md"])))
         self.b_md.setToolTip("" if self.b_md.isEnabled() else "Este libro se guardó sin transcripción (.md)")
@@ -1372,6 +1442,10 @@ class BookPage(QWidget):
         self.strip_lbl.setVisible(bool(imgs))
         self.strip.setVisible(bool(imgs))
         self.filler.setVisible(not imgs)
+
+    def _custody(self):
+        CustodyDialog(self, "book", self.b["id"], self.b["meta"], f"Propiedad y custodia — {self.b['title']}").exec()
+        self.win.refresh()
 
     def _images(self):
         self.win.navigate({"kind": "grid", "title": f"Imágenes de «{self.b['title']}»", "book": self.b["id"]})
@@ -1534,7 +1608,8 @@ class DetailPage(QWidget):
             return
         m = r["meta"]
         self.d_title.setText(m.get("title") or r["code"])
-        self.d_sub.setText(" · ".join(x for x in (m.get("medium"), m.get("date"), m.get("place"), r["code"]) if x))
+        self.d_sub.setText(" · ".join(x for x in (m.get("medium"), m.get("date"), m.get("place"), m.get("status"),
+                                                  r["code"]) if x))
         img = C._read(r["production"] or C._best_readable(r["files"]), 2600)
         self.viewer.set_image(img)
         QTimer.singleShot(0, self.viewer.fit)
@@ -1660,12 +1735,16 @@ class MetaEditor(QWidget):
             if k in ("description", "notes"):
                 e = QPlainTextEdit()
                 e.setFixedHeight(58)
-            elif k == "medium":
+            elif k in ("medium", "status"):
                 e = QComboBox()
                 e.setEditable(True)
-                e.addItems([""] + C.MEDIUMS)
+                e.addItems([""] + (C.MEDIUMS if k == "medium" else C.STATUSES))
             else:
                 e = QLineEdit()
+            if k == "url":
+                e.setPlaceholderText("https://… (de dónde se descargó)")
+                e.addAction(sym("export", ACCENT, 16), QLineEdit.TrailingPosition).triggered.connect(
+                    lambda _=False, e=e: e.text().strip() and QDesktopServices.openUrl(QUrl(e.text().strip())))
             if k == "people":
                 e.setPlaceholderText("Separadas por comas (los rostros reconocidos se añaden solos)")
             if k == "place":
@@ -1686,6 +1765,10 @@ class MetaEditor(QWidget):
         lay.addWidget(_btn("Elegir categorías…", slot=self._pick_cats))
         self.book_lbl = _label("", "muted", wrap=True)
         lay.addWidget(self.book_lbl)
+        lay.addSpacing(6)
+        lay.addWidget(_label("Línea de custodia", "section"))
+        self.custody = CustodyList(self, "img")
+        lay.addWidget(self.custody)
         lay.addSpacing(8)
         lay.addWidget(_btn("Guardar", "primary", self.save))
         lay.addStretch(1)
@@ -1707,6 +1790,7 @@ class MetaEditor(QWidget):
                 e.setText(v)
         self.cats = list(r["categories"])
         self._show_cats()
+        self.custody.set_ref(r["id"])
         b = C.book(r["book"]) if r.get("book") else None
         self.book_lbl.setText(f"Sacada de <b>{b['title']}</b> ({b['code']}), pág. {r.get('book_page') or '?'}. Si "
                               "cambia los datos del libro, se actualizan aquí." if b else "")
@@ -1738,6 +1822,15 @@ class MetaEditor(QWidget):
             else:
                 out[k] = e.text().strip()
         return out
+
+    def custody_changed(self):
+        """(Un movimiento nuevo cambia el estado, el propietario o la ubicación: se vuelven a leer.)"""
+        r = C.image(self.r["id"])
+        for k in ("status", "owner", "holder_location", "contact"):
+            e = self.edits[k]
+            v = r["meta"].get(k, "")
+            e.setCurrentText(v) if isinstance(e, QComboBox) else e.setText(v)
+        self.r = r
 
     def save(self):
         C.update_image(self.r["id"], meta=self._vals(), categories=self.cats)
@@ -1807,10 +1900,10 @@ class BulkEditDialog(QDialog):
         for k, lbl in C.FIELDS:
             if k in ("title", "description", "notes", "lat", "lon"):
                 continue
-            if k == "medium":
+            if k in ("medium", "status"):
                 e = QComboBox()
                 e.setEditable(True)
-                e.addItems([""] + C.MEDIUMS)
+                e.addItems([""] + (C.MEDIUMS if k == "medium" else C.STATUSES))
             else:
                 e = QLineEdit()
             self.edits[k] = e
@@ -1962,3 +2055,153 @@ class LinkDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+
+
+# ====================================================================== custodia
+class CustodyList(QWidget):
+    """Movimientos del original (ingreso, préstamo, devolución, traslado, venta, pérdida…), del más antiguo al
+    más reciente, con botones para anotar uno nuevo o quitarlo."""
+    changed = Signal()
+
+    def __init__(self, owner, kind):
+        super().__init__()
+        self.owner, self.kind, self.ref = owner, kind, None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.list = QListWidget()
+        self.list.setObjectName("custody")
+        self.list.setWordWrap(True)
+        self.list.setMinimumHeight(90)
+        self.list.setMaximumHeight(220)
+        lay.addWidget(self.list)
+        row = QHBoxLayout()
+        row.addWidget(_btn("Anotar movimiento…", slot=self._add))
+        row.addWidget(_btn("Quitar", slot=self._remove))
+        row.addStretch(1)
+        lay.addLayout(row)
+
+    def set_ref(self, ref):
+        self.ref = ref
+        self.list.clear()
+        rows = C.custody_of(self.kind, ref)
+        for c in reversed(rows):
+            who = ""
+            if c["from_party"] or c["to_party"]:
+                who = "\n" + " → ".join(x for x in (c["from_party"], c["to_party"]) if x)
+            extra = "".join(f"\n{x}" for x in (c["location"], c["contact"], c["notes"]) if x)
+            it = QListWidgetItem(f"{c['date']} · {c['event']}{who}{extra}")
+            it.setData(ROLE, c["id"])
+            self.list.addItem(it)
+        if not rows:
+            it = QListWidgetItem("Sin movimientos anotados.")
+            it.setFlags(Qt.NoItemFlags)
+            self.list.addItem(it)
+
+    def _add(self):
+        if self.ref is None:
+            return
+        dlg = CustodyEventDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        C.add_custody(self.kind, self.ref, **dlg.values())
+        self.set_ref(self.ref)
+        if hasattr(self.owner, "custody_changed"):
+            self.owner.custody_changed()
+        self.changed.emit()
+
+    def _remove(self):
+        it = self.list.currentItem()
+        if not it or it.data(ROLE) is None:
+            return
+        if QMessageBox.question(self, APP, "¿Quitar este movimiento de la línea de custodia?") == QMessageBox.Yes:
+            C.remove_custody(it.data(ROLE))
+            self.set_ref(self.ref)
+            self.changed.emit()
+
+
+class CustodyEventDialog(QDialog):
+    def __init__(self, parent, n=1):
+        super().__init__(parent)
+        self.setWindowTitle("Anotar un movimiento" + (f" ({n} imágenes)" if n > 1 else ""))
+        self.resize(460, 0)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        import datetime
+        self.date = QLineEdit(datetime.date.today().isoformat())
+        form.addRow("Fecha:", self.date)
+        self.event = QComboBox()
+        self.event.addItems(list(C.CUSTODY_EVENTS))
+        self.event.setEditable(True)
+        form.addRow("Movimiento:", self.event)
+        self.src = QLineEdit()
+        self.src.setPlaceholderText("Quién lo entrega (persona o institución)")
+        form.addRow("De:", self.src)
+        self.dst = QLineEdit()
+        self.dst.setPlaceholderText("Quién lo recibe")
+        form.addRow("A:", self.dst)
+        self.loc = QLineEdit()
+        self.loc.setPlaceholderText("Dónde queda (dirección, sala, caja, estante…)")
+        form.addRow("Ubicación:", self.loc)
+        self.contact = QLineEdit()
+        self.contact.setPlaceholderText("Teléfono, correo…")
+        form.addRow("Contacto:", self.contact)
+        self.notes = QPlainTextEdit()
+        self.notes.setFixedHeight(60)
+        self.notes.setPlaceholderText("Condiciones del préstamo, fecha de devolución prevista, estado físico…")
+        form.addRow("Notas:", self.notes)
+        lay.addLayout(form)
+        self.update_chk = QCheckBox("Actualizar el estado, el propietario y la ubicación actuales")
+        self.update_chk.setChecked(True)
+        lay.addWidget(self.update_chk)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def values(self):
+        return {"event": self.event.currentText().strip() or "Otro", "date": self.date.text().strip(),
+                "from_party": self.src.text(), "to_party": self.dst.text(), "location": self.loc.text(),
+                "contact": self.contact.text(), "notes": self.notes.toPlainText(),
+                "update_current": self.update_chk.isChecked()}
+
+
+class CustodyDialog(QDialog):
+    """Propiedad y custodia de un libro (estado, propietario, ubicación, contacto, URL y movimientos)."""
+
+    def __init__(self, parent, kind, ref, meta, title):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(520, 600)
+        self.kind, self.ref = kind, ref
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.edits = {}
+        for k, lbl in C.CUSTODY_FIELDS:
+            if k == "status":
+                e = QComboBox()
+                e.setEditable(True)
+                e.addItems([""] + C.STATUSES)
+                e.setCurrentText(meta.get(k, ""))
+            else:
+                e = QLineEdit(meta.get(k, ""))
+            self.edits[k] = e
+            form.addRow(lbl + ":", e)
+        lay.addLayout(form)
+        lay.addWidget(_label("Línea de custodia", "section"))
+        self.custody = CustodyList(self, kind)
+        self.custody.set_ref(ref)
+        lay.addWidget(self.custody, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Close)
+        bb.accepted.connect(self._save)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def custody_changed(self):
+        m = C.book(self.ref)["meta"] if self.kind == "book" else C.image(self.ref)["meta"]
+        for k, e in self.edits.items():
+            e.setCurrentText(m.get(k, "")) if isinstance(e, QComboBox) else e.setText(m.get(k, ""))
+
+    def _save(self):
+        vals = {k: (e.currentText() if isinstance(e, QComboBox) else e.text()).strip() for k, e in self.edits.items()}
+        C.set_custody_fields(self.kind, self.ref, vals)
+        self.accept()

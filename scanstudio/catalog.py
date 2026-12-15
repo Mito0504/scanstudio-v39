@@ -31,9 +31,25 @@ MEDIUMS = ["Fotografía", "Negativo", "Diapositiva", "Postal", "Documento", "Car
            "Tarjeta", "Otro"]
 FIELDS = [("title", "Título"), ("medium", "Medio"), ("description", "Descripción"), ("date", "Fecha"),
           ("creator", "Autor / fotógrafo"), ("engraver", "Grabador"), ("studio", "Estudio"),
-          ("publisher", "Editorial"), ("source", "Imagen sacada de"), ("people", "Personas en la imagen"),
+          ("publisher", "Editorial"), ("source", "Imagen sacada de"), ("url", "URL de origen (si se descargó)"),
+          ("people", "Personas en la imagen"),
           ("place", "Lugar (país, provincia, ciudad…)"), ("view", "Vista"), ("lat", "Latitud"),
-          ("lon", "Longitud"), ("keywords", "Palabras clave"), ("rights", "Derechos"), ("notes", "Notas")]
+          ("lon", "Longitud"), ("keywords", "Palabras clave"), ("rights", "Derechos"),
+          ("status", "Estado"), ("owner", "Propietario actual"), ("holder_location", "Ubicación actual del original"),
+          ("contact", "Contacto (teléfono, correo, dirección)"), ("notes", "Notas")]
+# datos de propiedad y custodia (también de los libros)
+CUSTODY_FIELDS = [("status", "Estado"), ("owner", "Propietario actual"),
+                  ("holder_location", "Ubicación actual del original"), ("contact", "Contacto"),
+                  ("url", "URL de origen (si se descargó)")]
+STATUSES = ["En custodia", "En préstamo", "En exhibición", "En restauración", "En tránsito", "Devuelto al propietario",
+            "Donado", "Vendido", "Extraviado", "Perdido", "Robado", "Destruido", "Sólo copia digital",
+            "Desconocido"]
+CUSTODY_EVENTS = {  # movimiento → estado en que queda (None: no cambia)
+    "Ingreso / adquisición": "En custodia", "Préstamo (sale)": "En préstamo", "Devolución (vuelve)": "En custodia",
+    "Traslado": None, "Exhibición": "En exhibición", "Restauración": "En restauración",
+    "Devolución al propietario": "Devuelto al propietario", "Donación": "Donado", "Venta": "Vendido",
+    "Extravío": "Extraviado", "Pérdida": "Perdido", "Robo": "Robado", "Hallazgo / recuperación": "En custodia",
+    "Destrucción": "Destruido", "Digitalización": None, "Revisión / inventario": None, "Otro": None}
 TEXT_FIELDS = [k for k, _ in FIELDS if k not in ("lat", "lon")]
 _LOCK = threading.RLock()
 _DB = None
@@ -70,6 +86,9 @@ CREATE TABLE IF NOT EXISTS persons(id INTEGER PRIMARY KEY, name TEXT UNIQUE, cat
 CREATE TABLE IF NOT EXISTS faces(id INTEGER PRIMARY KEY, image INTEGER, box TEXT, emb BLOB, person INTEGER,
     suggested INTEGER, score REAL, rejected TEXT);
 CREATE TABLE IF NOT EXISTS link_ignored(a INTEGER, b INTEGER, PRIMARY KEY(a, b));
+CREATE TABLE IF NOT EXISTS custody(id INTEGER PRIMARY KEY, kind TEXT, ref INTEGER, date TEXT, event TEXT,
+    from_party TEXT, to_party TEXT, location TEXT, contact TEXT, notes TEXT, created TEXT);
+CREATE INDEX IF NOT EXISTS i_custody ON custody(kind, ref);
 CREATE INDEX IF NOT EXISTS i_img_folder ON images(folder);
 CREATE INDEX IF NOT EXISTS i_img_book ON images(book);
 CREATE INDEX IF NOT EXISTS i_img_primary ON images(primary_id);
@@ -301,6 +320,8 @@ def _image_body(r, meta):
     parts = [meta.get(k, "") for k in TEXT_FIELDS] + cats + persons + [book, folder_names]
     parts += [meta.get(k, "") for k in ("book_title", "book_author", "book_publisher", "book_date")]
     files = " ".join(os.path.basename(f) for f in json.loads(r["files"] or "[]"))
+    files += " " + " ".join(" ".join(str(c[k] or "") for k in ("event", "from_party", "to_party", "location"))
+                            for c in custody_of("img", r["id"]))
     return " ".join(str(x) for x in parts if x) + " " + files
 
 
@@ -459,13 +480,17 @@ def file_meta(r):
     m = dict(r["meta"])
     extra = []
     for k, lbl in (("medium", "Medio"), ("engraver", "Grabador"), ("studio", "Estudio"), ("view", "Vista"),
-                   ("notes", "Notas")):
+                   ("url", "URL de origen"), ("status", "Estado"), ("owner", "Propietario actual"),
+                   ("holder_location", "Ubicación actual del original"), ("contact", "Contacto"), ("notes", "Notas")):
         if m.get(k):
             extra.append(f"{lbl}: {m[k]}")
     if r.get("lat") is not None and r.get("lon") is not None:
         extra.append(f"Coordenadas: {r['lat']:.6f}, {r['lon']:.6f}")
     if r.get("categories"):
         extra.append("Categorías: " + ", ".join(r["categories"]))
+    cs = custody_summary("img", r["id"])
+    if cs:
+        extra.append("Custodia: " + cs)
     extra.append(f"Código: {r['code']}")
     m["description"] = "; ".join(x for x in [m.get("description", "")] + extra if x)
     kw = [k.strip() for k in m.get("keywords", "").split(",") if k.strip()] + list(r.get("categories") or [])
@@ -474,7 +499,9 @@ def file_meta(r):
     kw.append(r["code"])
     m["keywords"] = ", ".join(dict.fromkeys(kw))
     return {k: v for k, v in m.items() if not k.startswith("book_") and k not in ("engraver", "studio", "view",
-                                                                                   "notes", "medium")}
+                                                                                   "notes", "medium", "url", "status",
+                                                                                   "owner", "holder_location",
+                                                                                   "contact")}
 
 
 def write_file_meta(r):
@@ -551,6 +578,13 @@ def _free(path):
     return f"{b} ({k}){e}"
 
 
+def custody_summary(kind, ref):
+    """La línea de custodia en texto (para los archivos y la exportación)."""
+    return " | ".join(f"{c['date']}: {c['event']}" + (f", de {c['from_party']}" if c["from_party"] else "") +
+                      (f" a {c['to_party']}" if c["to_party"] else "") +
+                      (f" ({c['location']})" if c["location"] else "") for c in custody_of(kind, ref))
+
+
 def remove_image(iid):
     """Quita la imagen del catálogo (los archivos NO se borran)."""
     r = image(iid)
@@ -559,6 +593,7 @@ def remove_image(iid):
         c.execute("UPDATE images SET primary_id=NULL WHERE primary_id=?", (iid,))
         c.execute("DELETE FROM image_categories WHERE image=?", (iid,))
         c.execute("DELETE FROM faces WHERE image=?", (iid,))
+        c.execute("DELETE FROM custody WHERE kind='img' AND ref=?", (iid,))
         c.execute("DELETE FROM images WHERE id=?", (iid,))
         c.execute("DELETE FROM search WHERE kind='img' AND ref=?", (iid,))
     if r and thumb(r["code"]):
@@ -741,7 +776,8 @@ def _fts_query(text):
 
 
 def search_images(text="", folder_id=None, recursive=True, category=None, person=None, book=None, place=None,
-                  year=None, favorites=False, only_primary=True, limit=5000, medium=None, view=None, recent=False):
+                  year=None, favorites=False, only_primary=True, limit=5000, medium=None, view=None, recent=False,
+                  status=None):
     """Imágenes que cumplen los filtros (texto libre, código, carpeta, categoría, persona, libro, lugar, año…).
     Por defecto sólo la versión principal de cada grupo."""
     where, args = [], []
@@ -780,6 +816,9 @@ def search_images(text="", folder_id=None, recursive=True, category=None, person
     if medium:
         where.append("json_extract(i.meta, '$.medium')=?")
         args.append(medium)
+    if status:
+        where.append("json_extract(i.meta, '$.status')=?")
+        args.append(status)
     if view:
         where.append("json_extract(i.meta, '$.view')=?")
         args.append(view)
@@ -882,7 +921,8 @@ def _index_book(bid):
     b = book(bid)
     if b:
         _index("book", bid, b["code"], " ".join(str(b.get(k) or "") for k in ("title", "author", "publisher",
-                                                                               "date", "dimensions")))
+                                                                               "date", "dimensions")) + " " +
+               " ".join(str(b["meta"].get(k) or "") for k, _ in CUSTODY_FIELDS))
 
 
 def book(bid):
@@ -1172,3 +1212,194 @@ def _embedded_meta(path):
         return m
     except Exception:  # noqa: BLE001
         return {}
+
+
+
+# ------------------------------------------------------------------ línea de custodia
+def custody_of(kind, ref):
+    """Movimientos de una imagen («img») o un libro («book»), del más antiguo al más reciente."""
+    return [dict(r) for r in db().execute("SELECT * FROM custody WHERE kind=? AND ref=? ORDER BY date, id",
+                                          (kind, ref))]
+
+
+def add_custody(kind, ref, event, date="", from_party="", to_party="", location="", contact="", notes="",
+                update_current=True):
+    """Anota un movimiento (préstamo, devolución, traslado, venta…) y, si update_current, deja al día el
+    propietario o tenedor, la ubicación, el contacto y el estado del original."""
+    date = (date or _now()[:10]).strip()
+    with _LOCK:
+        cid = db().execute("INSERT INTO custody(kind, ref, date, event, from_party, to_party, location, contact, "
+                           "notes, created) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (kind, ref, date, event, from_party.strip(), to_party.strip(), location.strip(),
+                            contact.strip(), notes.strip(), _now())).lastrowid
+    if update_current:
+        changes = {}
+        if to_party.strip() and event not in ("Préstamo (sale)", "Exhibición", "Restauración", "Traslado",
+                                              "Extravío", "Pérdida", "Robo", "Destrucción"):
+            changes["owner"] = to_party.strip()
+        if location.strip():
+            changes["holder_location"] = location.strip()
+        if contact.strip():
+            changes["contact"] = contact.strip()
+        st = CUSTODY_EVENTS.get(event)
+        if st:
+            changes["status"] = st
+        if event == "Préstamo (sale)" and to_party.strip():
+            changes["status"] = "En préstamo"
+            changes["holder_location"] = location.strip() or to_party.strip()
+        set_custody_fields(kind, ref, changes)
+    elif kind == "img":
+        reindex_image(ref)
+    return cid
+
+
+def remove_custody(cid):
+    r = db().execute("SELECT kind, ref FROM custody WHERE id=?", (cid,)).fetchone()
+    with _LOCK:
+        db().execute("DELETE FROM custody WHERE id=?", (cid,))
+    if r and r["kind"] == "img":
+        reindex_image(r["ref"])
+
+
+def set_custody_fields(kind, ref, fields):
+    """Estado, propietario, ubicación, contacto, URL de una imagen o un libro."""
+    if not fields:
+        return
+    if kind == "img":
+        r = image(ref)
+        if r:
+            update_image(ref, meta=dict(r["meta"], **fields, lat=r.get("lat") or "", lon=r.get("lon") or ""))
+    else:
+        b = book(ref)
+        if b:
+            m = dict(b["meta"])
+            for k, v in fields.items():
+                if v:
+                    m[k] = v
+                else:
+                    m.pop(k, None)
+            with _LOCK:
+                db().execute("UPDATE books SET meta=? WHERE id=?", (json.dumps(m, ensure_ascii=False), ref))
+            _index_book(ref)
+
+
+def statuses():
+    """Estados con número de imágenes y portada: {estado: (n, código)}."""
+    out = {}
+    for r in db().execute("SELECT json_extract(meta, '$.status') AS s, code FROM images WHERE s IS NOT NULL "
+                          "AND s<>'' AND primary_id IS NULL ORDER BY id DESC"):
+        n, c = out.get(r["s"], (0, r["code"]))
+        out[r["s"]] = (n + 1, c)
+    return out
+
+
+# ------------------------------------------------------------------ exportar en 7z
+def export_7z(path, ids=None, books_too=True, progress=None):
+    """Exporta a un .7z: los archivos de las imágenes (con sus carpetas), los libros (PDF y transcripción) y un
+    catálogo legible (catalogo.json, catalogo.csv, LEEME.txt) con todos los datos, versiones, personas y la línea
+    de custodia; además, una copia de la base de datos para restaurar. ids=None: todo."""
+    import csv
+    import io
+    import tempfile
+    import py7zr
+    rows = [image(i) for i in ids] if ids else [_row(r) for r in db().execute("SELECT * FROM images ORDER BY id")]
+    rows = [r for r in rows if r]
+    bks = []
+    if books_too:
+        bids = ({r["book"] for r in rows if r.get("book")} if ids else
+                [r["id"] for r in db().execute("SELECT id FROM books ORDER BY id")])
+        bks = [book(b) for b in bids if book(b)]
+    tmp = tempfile.mkdtemp(prefix="scanstudio_7z_")
+    used = set()
+    data = {"generado": _now(), "imagenes": [], "libros": []}
+
+    def arc(name):
+        base, ext = os.path.splitext(name)
+        k, out = 2, name
+        while out.lower() in used:
+            out = f"{base} ({k}){ext}"
+            k += 1
+        used.add(out.lower())
+        return out
+    files = []
+    for r in rows:
+        sub = "/".join(["Galería"] + [_clean_name(n) for n in folder_chain(r["folder"])])
+        names = []
+        for f in r["files"]:
+            if os.path.isfile(f):
+                a = arc(f"{sub}/{os.path.basename(f)}")
+                files.append((f, a))
+                names.append(a)
+                side = os.path.splitext(f)[0] + ".xmp"
+                if os.path.isfile(side):
+                    files.append((side, arc(os.path.splitext(a)[0] + ".xmp")))
+        persons = [x["name"] for x in db().execute(
+            "SELECT DISTINCT p.name FROM faces f JOIN persons p ON p.id=f.person WHERE f.image=?", (r["id"],))]
+        main = r["primary_id"]
+        data["imagenes"].append({
+            "codigo": r["code"], "archivos": names, "carpeta": " / ".join(folder_chain(r["folder"])),
+            "ancho": r["width"], "alto": r["height"], "ppp": r["dpi"], "datos": r["meta"],
+            "categorias": r["categories"], "personas_reconocidas": persons, "favorita": bool(r["favorite"]),
+            "latitud": r["lat"], "longitud": r["lon"],
+            "version_de": image(main)["code"] if main and image(main) else None,
+            "libro": book(r["book"])["code"] if r.get("book") and book(r["book"]) else None,
+            "pagina_del_libro": r.get("book_page"), "custodia": custody_of("img", r["id"])})
+    for b in bks:
+        sub = "Libros/" + _clean_name(f"{b['code']} {b['title'] or ''}")
+        names = []
+        for f in (b["pdf"], b.get("md"), b.get("txt")):
+            if f and os.path.isfile(f):
+                a = arc(f"{sub}/{os.path.basename(f)}")
+                files.append((f, a))
+                names.append(a)
+        data["libros"].append({"codigo": b["code"], "titulo": b["title"], "autor": b["author"],
+                               "editorial": b["publisher"], "fecha": b["date"], "dimensiones": b["dimensions"],
+                               "paginas": b["pages"], "archivos": names, "datos": b["meta"],
+                               "custodia": custody_of("book", b["id"])})
+    with open(os.path.join(tmp, "catalogo.json"), "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+    cols = ["codigo", "titulo", "medio", "fecha", "autor", "grabador", "estudio", "editorial", "sacada_de", "url",
+            "personas", "lugar", "latitud", "longitud", "categorias", "estado", "propietario", "ubicacion_actual",
+            "contacto", "custodia", "archivos"]
+    buf = io.StringIO()
+    wr = csv.writer(buf, delimiter=";")
+    wr.writerow(cols)
+    for r, d in zip(rows, data["imagenes"]):
+        m = r["meta"]
+        wr.writerow([r["code"], m.get("title", ""), m.get("medium", ""), m.get("date", ""), m.get("creator", ""),
+                     m.get("engraver", ""), m.get("studio", ""), m.get("publisher", ""), m.get("source", ""),
+                     m.get("url", ""), m.get("people", ""), m.get("place", ""), r["lat"] or "", r["lon"] or "",
+                     ", ".join(r["categories"]), m.get("status", ""), m.get("owner", ""),
+                     m.get("holder_location", ""), m.get("contact", ""), custody_summary("img", r["id"]),
+                     " | ".join(d["archivos"])])
+    with open(os.path.join(tmp, "catalogo.csv"), "w", encoding="utf-8-sig", newline="") as fh:
+        fh.write(buf.getvalue())
+    with open(os.path.join(tmp, "LEEME.txt"), "w", encoding="utf-8") as fh:
+        fh.write(f"Exportado desde ScanStudio el {_now()}.\n\n{len(rows)} imagen(es) y {len(bks)} libro(s).\n"
+                 "Galería/: las imágenes, en sus carpetas (master, producción y demás versiones).\n"
+                 "Libros/: el PDF y la transcripción de cada libro.\n"
+                 "catalogo.csv: una fila por imagen (se abre con Excel).\n"
+                 "catalogo.json: todos los datos, versiones, personas y la línea de custodia.\n"
+                 "catalogo.db: copia de la base de datos de ScanStudio (para restaurar).\n")
+    bak = sqlite3.connect(os.path.join(tmp, "catalogo.db"))
+    with _LOCK:
+        db().backup(bak)
+    bak.close()
+    for n in ("catalogo.json", "catalogo.csv", "LEEME.txt", "catalogo.db"):
+        files.append((os.path.join(tmp, n), n))
+    total = sum(os.path.getsize(f) for f, _ in files) or 1
+    done = 0
+    part = path + ".parcial"
+    try:
+        with py7zr.SevenZipFile(part, "w") as z:
+            for f, a in files:
+                if progress:
+                    progress(f"Comprimiendo {os.path.basename(f)}…", done / total)
+                z.write(f, a)
+                done += os.path.getsize(f)
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {"path": path, "images": len(rows), "books": len(bks), "files": len(files)}

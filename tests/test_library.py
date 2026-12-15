@@ -110,6 +110,24 @@ def main():
     check(C.book_images(bid)[0]["meta"]["source"].startswith("«Nuevo» — Ana Pérez"),
           "datos del libro corregidos → actualizados en sus imágenes")
 
+    # propiedad, estado, URL y línea de custodia
+    iid = ids[0]
+    C.update_image(iid, meta=dict(C.image(iid)["meta"], url="https://ejemplo.org/foto.jpg"))
+    C.add_custody("img", iid, "Ingreso / adquisición", "1998-05-01", "Familia Pérez", "Museo Nacional",
+                  "Bodega 3, estante B", "museo@ejemplo.org")
+    C.add_custody("img", iid, "Préstamo (sale)", "2024-02-10", "Museo Nacional", "Biblioteca Municipal")
+    m = C.image(iid)["meta"]
+    check(m.get("status") == "En préstamo" and m.get("owner") == "Museo Nacional"
+          and m.get("holder_location") == "Biblioteca Municipal" and m.get("contact") == "museo@ejemplo.org",
+          f"la custodia deja al día estado, propietario, ubicación y contacto ({m.get('status')}, {m.get('owner')})")
+    check([c["event"] for c in C.custody_of("img", iid)] == ["Ingreso / adquisición", "Préstamo (sale)"],
+          "línea de custodia en orden")
+    check(len(C.search_images(status="En préstamo")) == 1 and len(C.search_images("biblioteca municipal")) == 1,
+          "filtro por estado y búsqueda por quién lo tiene")
+    from PIL import Image
+    xmp = Image.open(C.image(iid)["files"][0]).info.get("XML:com.adobe.xmp") or ""
+    check("ejemplo.org" in xmp and "Préstamo" in xmp, "URL y custodia también dentro del archivo")
+
     # la ventana
     from scanstudio.gui.library_window import LibraryWindow
     w = LibraryWindow(None, "gallery")
@@ -130,7 +148,30 @@ def main():
     w.search.setText("ricardo")
     w._do_search()
     check(w.grid_page.grid.count() == 3 and w.grid_page.chips.count() >= 1, "buscar un nombre: fotos y la persona")
+    w.open_image(iid, ids)
+    me = w.detail_page.meta
+    check(me.edits["status"].currentText() == "En préstamo" and "Préstamo" in me.custody.list.item(0).text(),
+          "panel ⓘ: estado y línea de custodia (lo más reciente arriba)")
+    w.navigate({"kind": "albums", "title": "Estado y custodia", "what": "statuses"})
+    check(w.albums_page.list.count() == 1, "«Estado y custodia» como álbumes")
     w.close()
+
+    # exportar todo en 7z
+    import py7zr
+    out7 = os.path.join(tempfile.mkdtemp(prefix="exp7z_"), "todo.7z")
+    res = C.export_7z(out7)
+    with py7zr.SevenZipFile(out7) as z:
+        names = z.getnames()
+        z.extractall(os.path.dirname(out7))
+    import json
+    with open(os.path.join(os.path.dirname(out7), "catalogo.json"), encoding="utf-8") as fh:
+        cat = json.load(fh)
+    check(res["images"] == len(C.search_images(only_primary=False, limit=100000)) and res["books"] == 1
+          and any(n.startswith("Galería/Viaje/") for n in names) and any(n.startswith("Libros/") for n in names)
+          and {"catalogo.csv", "catalogo.db", "LEEME.txt"} <= set(names),
+          f"7z: imágenes en sus carpetas, libros y catálogo ({res['files']} archivos)")
+    ent = [x for x in cat["imagenes"] if x["codigo"] == C.image(iid)["code"]][0]
+    check(len(ent["custodia"]) == 2 and ent["datos"].get("url"), "el catálogo del 7z lleva los datos y la custodia")
     C.close()
     print("\nFALLOS:", tbs.FAILS)
     return tbs.FAILS

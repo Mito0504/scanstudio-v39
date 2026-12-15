@@ -260,8 +260,16 @@ Una ventana al estilo de Fotos de iOS:
 - **Versiones**: copias iguales o la misma foto en otra calidad se detectan (huella perceptiva + puntos
   característicos), se enlazan solas si son idénticas y, si sólo se parecen, se proponen en «Posibles repetidas».
   La principal es la de mejor calidad.
-- Los datos (autor, fecha, personas, grabador, estudio, editorial, «imagen sacada de», medio, lugar…) se guardan
-  también dentro de los archivos (XMP).
+- **Propiedad y custodia** (imágenes y libros): estado (en custodia, en préstamo, en restauración, perdido,
+  robado…), propietario actual, ubicación actual del original, contacto y URL de origen si se descargó. La
+  **línea de custodia** anota cada movimiento (ingreso, préstamo, devolución, traslado, venta, donación, pérdida,
+  hallazgo…) con fecha, de quién a quién, dónde y notas, y deja al día el estado y la ubicación. «Estado y
+  custodia» agrupa las imágenes por estado.
+- **Exportar todo en 7z** (o sólo lo seleccionado): las imágenes en sus carpetas, los libros (PDF y
+  transcripción), `catalogo.csv` (Excel), `catalogo.json` (todos los datos, versiones, personas y custodia) y una
+  copia de la base de datos.
+- Los datos (autor, fecha, personas, grabador, estudio, editorial, «imagen sacada de», URL, medio, lugar, estado,
+  propietario, custodia…) se guardan también dentro de los archivos (XMP).
 
 ## Originales antiguos
 
@@ -367,5 +375,5 @@ Windows ya trae PaddleOCR PP-OCRv5 (RapidOCR + ONNX Runtime, Apache-2.0); desde 
 ## Licencia
 
 ScanStudio V39 es software libre bajo la **GNU General Public License v3.0** (ver [LICENSE](LICENSE)).
-Incluye los modelos de caras YuNet (MIT) y SFace (Apache-2.0) de OpenCV Zoo, el de maquetación PP-DocLayoutV3 de PaddleOCR con RapidLayout (Apache-2.0) y los modelos PP-OCRv5 de PaddleOCR con RapidOCR y ONNX Runtime (Apache-2.0 / MIT). Epson y Perfection son marcas de
+Incluye los modelos de caras YuNet (MIT) y SFace (Apache-2.0) de OpenCV Zoo, el de maquetación PP-DocLayoutV3 de PaddleOCR con RapidLayout (Apache-2.0), py7zr (LGPL-2.1) y los modelos PP-OCRv5 de PaddleOCR con RapidOCR y ONNX Runtime (Apache-2.0 / MIT). Epson y Perfection son marcas de
 Seiko Epson Corporation; este proyecto no está afiliado a Epson.
