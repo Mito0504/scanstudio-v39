@@ -2034,14 +2034,8 @@ class MainWindow(QMainWindow):
                 x, y, w, h = sel
                 return (x * bw, y * bh, w * bw, h * bh)
             return None
-        if mode in ("auto", "multi", "book") and self.preview_quads:
-            pts = np.vstack(self.preview_quads)
-            x0, y0 = pts.min(0)
-            x1, y1 = pts.max(0)
-            m = 4.0  # mm de margen
-            x0, y0 = max(0, x0 * bw - m), max(0, y0 * bh - m)
-            x1, y1 = min(bw, x1 * bw + m), min(bh, y1 * bh + m)
-            return (x0, y0, x1 - x0, y1 - y0)
+        # libro y detección automática: siempre la cama completa. Lo detectado en la vista previa (a baja
+        # resolución) puede quedarse corto y cortar el original; el recorte se hace después, sobre el escaneo.
         return None
 
     def _update_info(self, *_):

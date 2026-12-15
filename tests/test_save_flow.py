@@ -147,6 +147,10 @@ def main():
           f"zona marcada en la vista previa: se escanea sólo {a[2]:.0f} × {a[3]:.0f} mm de {bw:.0f} × {bh:.0f}")
     w.view.set_selection(None)
     check(w._area_mm() is None, "sin zona marcada: la cama completa")
+    # libro: aunque la vista previa detecte el libro más pequeño, se escanea la cama completa (no se corta)
+    w.area_cb.setCurrentIndex(w.area_cb.findData("book"))
+    w.preview_quads = [np.array([[0.2, 0.2], [0.7, 0.2], [0.7, 0.7], [0.2, 0.7]], np.float32)]
+    check(w._area_mm() is None, "libro detectado en la vista previa: se escanea la cama completa")
     w.close()
     print("\nFALLOS:", FAILS)
     return FAILS
