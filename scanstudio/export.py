@@ -843,6 +843,43 @@ def _set_pdf_meta(path, meta):
         pdf.save(path)
 
 
+def set_pdf_details(path, meta):
+    """Datos de catálogo del PDF que no admiten img2pdf/OCRmyPDF: propiedades del documento (también editorial,
+    fecha y dimensiones, que Windows/Acrobat muestran como propiedades personalizadas) y XMP Dublin Core."""
+    from . import metadata as md
+    m = md.clean(meta)
+    if not m:
+        return False
+    try:
+        import pikepdf
+    except ImportError:
+        return False
+    info = md.pdf_info(m)
+    iso = md.iso_date(m.get("date", ""))
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for k, key in (("title", "/Title"), ("author", "/Author"), ("subject", "/Subject"),
+                       ("keywords", "/Keywords")):
+            if k in info:
+                pdf.docinfo[key] = info[k]
+        for k, key in (("publisher", "/Publisher"), ("date", "/Fecha"), ("dimensions", "/Dimensiones")):
+            if m.get(k):
+                pdf.docinfo[key] = m[k]
+        with pdf.open_metadata(set_pikepdf_as_editor=False) as x:
+            if m.get("title"):
+                x["dc:title"] = m["title"]
+            if m.get("creator"):
+                x["dc:creator"] = [m["creator"]]
+            if m.get("publisher"):
+                x["dc:publisher"] = {m["publisher"]}
+            if iso:
+                x["dc:date"] = [iso]
+            if info.get("subject"):
+                x["dc:description"] = info["subject"]
+            x["xmp:CreatorTool"] = md.SOFTWARE
+        pdf.save(path)
+    return True
+
+
 def _ocr_tesseract(path, pages, lang, sidecar, progress, meta=None):
     from .proc import run_lines
     exe = find_tesseract()
@@ -877,6 +914,17 @@ def _ocr_tesseract(path, pages, lang, sidecar, progress, meta=None):
 
 
 # ------------------------------------------------------------ nombres ----------
+def named_file(folder: str, name: str, exts) -> str:
+    """«nombre.ext» en la carpeta; si ya existe (con cualquiera de las extensiones), «nombre (2).ext»…"""
+    exts = [exts] if isinstance(exts, str) else list(exts)
+    k = 1
+    while True:
+        base = os.path.join(folder, name if k == 1 else f"{name} ({k})")
+        if not any(os.path.exists(base + e) for e in exts):
+            return base + exts[0]
+        k += 1
+
+
 def next_basename(folder: str, pattern: str, exts) -> str:
     """Ruta base (sin extensión) libre para TODAS las extensiones indicadas."""
     return os.path.splitext(next_filename(folder, pattern, list(exts)))[0]

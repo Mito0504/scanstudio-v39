@@ -54,6 +54,31 @@ if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
                     rep["paddle_error"] = traceback.format_exc()[-1500:]
         except Exception as e:  # noqa: BLE001
             rep["ocr_error"] = repr(e)
+    if "--figures" in sys.argv:  # detección de imágenes en una página de prueba y modelos de rostros
+        try:
+            import numpy as np
+            import cv2
+            from scanstudio import faces, figures
+            page = np.full((1400, 1000, 3), 238, np.uint8)
+            for y in range(100, 1300, 30):
+                if not 380 < y < 820:
+                    cv2.putText(page, "nnnn nnnnnnn nnn nnnnnnnnn nnnnn nnnnnn", (90, y), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.6, (30, 30, 30), 2)
+            rng = np.random.default_rng(1)
+            pic = cv2.GaussianBlur(rng.integers(0, 255, (400, 620, 3)).astype(np.uint8), (0, 0), 6)
+            for _ in range(20):
+                cv2.circle(pic, tuple(int(v) for v in rng.integers(0, 600, 2)), int(rng.integers(10, 60)),
+                           tuple(int(v) for v in rng.integers(0, 255, 3)), -1)
+            page[400:800, 190:810] = pic
+            rep["figures_model"] = figures.available()
+            rep["figures_found"] = [[round(v, 2) for v in f["box"]] for f in figures.detect(page)]
+            rep["faces_models"] = faces.available()
+            if faces.available():
+                faces._nets()
+                rep["faces_loaded"] = True
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            rep["figures_error"] = traceback.format_exc()[-1500:]
     out = json.dumps(rep, ensure_ascii=False, indent=1) + "\n"
     if sys.stdout is not None:
         sys.stdout.write(out)

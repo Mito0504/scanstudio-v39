@@ -8,6 +8,7 @@ Se escriben en los estándares que leen los programas de fotos y de archivo:
 """
 from __future__ import annotations
 
+import os
 import re
 from xml.sax.saxutils import escape
 
@@ -18,6 +19,7 @@ FIELDS = [
     ("people", "Personas (separadas por comas)"),
     ("source", "Álbum / procedencia"),
     ("creator", "Autor / fotógrafo"),
+    ("publisher", "Editorial / editor"),
     ("rights", "Derechos"),
     ("keywords", "Palabras clave (separadas por comas)"),
     ("description", "Descripción / notas"),
@@ -71,6 +73,10 @@ def xmp_packet(meta: dict) -> bytes:
         parts.append(alt("dc:description", desc))
     if "creator" in m:
         parts.append(seq("dc:creator", [m["creator"]]))
+    if "publisher" in m:
+        parts.append(bag("dc:publisher", [m["publisher"]]))
+    if "dimensions" in m:
+        parts.append(f"<scanstudio:Dimensiones>{escape(m['dimensions'])}</scanstudio:Dimensiones>")
     if "rights" in m:
         parts.append(alt("dc:rights", m["rights"]))
     if "source" in m:
@@ -151,7 +157,9 @@ def pdf_info(meta: dict) -> dict:
         out["title"] = m["title"]
     if m.get("creator"):
         out["author"] = m["creator"]
-    subj = "; ".join(x for x in (m.get("description"), m.get("source"), m.get("place"), m.get("date")) if x)
+    subj = "; ".join(x for x in (m.get("description"), m.get("source"), m.get("place"),
+                                 f"Editorial: {m['publisher']}" if m.get("publisher") else "", m.get("date"),
+                                 f"Dimensiones: {m['dimensions']}" if m.get("dimensions") else "") if x)
     if subj:
         out["subject"] = subj
     kw = _list(m.get("keywords")) + _list(m.get("people"))
@@ -170,3 +178,102 @@ def write_sidecar(image_path: str, meta: dict) -> str | None:
     with open(path, "wb") as fh:
         fh.write(pkt)
     return path
+
+
+# ------------------------------------------------------------------ lectura (al importar)
+_NS = {"rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#", "dc": "http://purl.org/dc/elements/1.1/",
+       "photoshop": "http://ns.adobe.com/photoshop/1.0/", "xmp": "http://ns.adobe.com/xap/1.0/",
+       "Iptc4xmpCore": "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+       "Iptc4xmpExt": "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+       "scanstudio": "https://scanstudio.local/ns/1.0/", "exif": "http://ns.adobe.com/exif/1.0/"}
+
+
+def _xmp_bytes(path):
+    side = os.path.splitext(path)[0] + ".xmp"
+    if os.path.isfile(side):
+        with open(side, "rb") as fh:
+            return fh.read()
+    with open(path, "rb") as fh:
+        data = fh.read(16 * 1024 * 1024)
+    a = data.find(b"<x:xmpmeta")
+    b = data.find(b"</x:xmpmeta>", a)
+    return data[a:b + len(b"</x:xmpmeta>")] if a >= 0 and b > a else b""
+
+
+def parse_xmp(data: bytes) -> dict:
+    import xml.etree.ElementTree as ET
+    if not data:
+        return {}
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return {}
+
+    def items(tag):
+        out = []
+        for el in root.iter("{%s}%s" % (_NS[tag.split(":")[0]], tag.split(":")[1])):
+            lis = [x.text for x in el.iter("{%s}li" % _NS["rdf"]) if x.text]
+            out += lis or ([el.text] if el.text and el.text.strip() else [])
+        return [x.strip() for x in out if x and x.strip()]
+    m = {}
+    for key, tag in (("title", "dc:title"), ("description", "dc:description"), ("creator", "dc:creator"),
+                     ("publisher", "dc:publisher"), ("rights", "dc:rights"), ("source", "dc:source"),
+                     ("dimensions", "scanstudio:Dimensiones"), ("place", "Iptc4xmpCore:Location")):
+        v = items(tag)
+        if v:
+            m[key] = ", ".join(dict.fromkeys(v))
+    date = items("scanstudio:FechaTexto") or items("photoshop:DateCreated") or items("dc:date")
+    if date:
+        m["date"] = date[0]
+    if "place" not in m:
+        v = items("photoshop:City")
+        if v:
+            m["place"] = v[0]
+    people = items("Iptc4xmpExt:PersonInImage")
+    if people:
+        m["people"] = ", ".join(people)
+    subj = [s for s in items("dc:subject") if s not in people]
+    if subj:
+        m["keywords"] = ", ".join(subj)
+    return m
+
+
+def _exif_meta(path):
+    from PIL import Image
+    m = {}
+    try:
+        with Image.open(path) as im:
+            ex = im.getexif()
+            if not ex:
+                return m
+            for tag, key in ((0x010E, "description"), (0x013B, "creator"), (0x8298, "rights")):
+                if ex.get(tag):
+                    m[key] = str(ex[tag]).strip()
+            sub = ex.get_ifd(0x8769)
+            dt = sub.get(0x9003) or ex.get(0x0132)
+            if dt:
+                d = str(dt)[:10].replace(":", "-")
+                m["date"] = d
+            gps = ex.get_ifd(0x8825)
+            if gps and 2 in gps and 4 in gps:
+                def deg(v):
+                    return float(v[0]) + float(v[1]) / 60 + float(v[2]) / 3600
+                lat, lon = deg(gps[2]), deg(gps[4])
+                if str(gps.get(1, "N")).upper().startswith("S"):
+                    lat = -lat
+                if str(gps.get(3, "E")).upper().startswith("W"):
+                    lon = -lon
+                m["lat"], m["lon"] = f"{lat:.6f}", f"{lon:.6f}"
+    except Exception:  # noqa: BLE001
+        pass
+    return m
+
+
+def read_meta(path: str) -> dict:
+    """Datos que ya trae un archivo (EXIF, incluidas las coordenadas GPS, y XMP incrustado o al lado)."""
+    m = _exif_meta(path) if path.lower().endswith((".jpg", ".jpeg", ".tif", ".tiff", ".png", ".webp", ".heic")) else {}
+    try:
+        m.update({k: v for k, v in parse_xmp(_xmp_bytes(path)).items() if v})
+    except OSError:
+        pass
+    return m

@@ -66,11 +66,14 @@ def _jsonable(v):
     return None
 
 
-def write_manifest(kind, pages, started=None):
-    """pages: [{"id", "name", "dpi", "color", "adj", "meta", "saved_path"}] en el orden de la serie."""
+def write_manifest(kind, pages, started=None, info=None):
+    """pages: [{"id", "name", "dpi", "color", "adj", "meta", "saved_path"}] en el orden de la serie.
+    info: datos del libro (título, autor, editorial, fecha)."""
     d = folder()
     data = {"kind": kind, "started": started or _dt.datetime.now().isoformat(timespec="seconds"),
             "updated": _dt.datetime.now().isoformat(timespec="seconds"), "pages": _jsonable(pages)}
+    if info:
+        data["info"] = _jsonable(info)
     tmp = os.path.join(d, MANIFEST + ".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=1)

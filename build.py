@@ -70,6 +70,11 @@ def build():
            # PaddleOCR PP-OCRv5 (RapidOCR + ONNX Runtime), con sus modelos
            "--collect-all", "rapidocr", "--collect-all", "onnxruntime", "--collect-submodules", "omegaconf",
            "--hidden-import", "pyclipper", "--hidden-import", "shapely", "--hidden-import", "colorlog",
+           # imágenes dentro de las páginas (PP-DocLayoutV3 con RapidLayout), biblioteca, galería y rostros
+           "--collect-all", "rapid_layout",
+           "--hidden-import", "scanstudio.figures", "--hidden-import", "scanstudio.catalog",
+           "--hidden-import", "scanstudio.faces", "--hidden-import", "scanstudio.gui.library_window",
+           "--hidden-import", "scanstudio.gui.figures_dialog", "--hidden-import", "scanstudio.gui.book_dialog",
            # módulos grandes que la app no usa
            "--exclude-module", "tkinter", "--exclude-module", "matplotlib",
            "--exclude-module", "ocrmypdf",
@@ -88,6 +93,12 @@ def build():
         for f in os.listdir(models):
             if f.endswith(".onnx") and f not in keep:
                 os.remove(os.path.join(models, f))
+    # (de RapidLayout sólo se usa PP-DocLayoutV3)
+    layout = os.path.join(out, "_internal", "rapid_layout", "models")
+    if os.path.isdir(layout):
+        for f in os.listdir(layout):
+            if f.endswith(".onnx") and f != "pp_doc_layoutv3.onnx":
+                os.remove(os.path.join(layout, f))
     for f in ("README.md",):
         shutil.copy(os.path.join(ROOT, f), out)
     z = shutil.make_archive(os.path.join(ROOT, "dist", NAME.replace(" ", "_") + "_Windows"), "zip",

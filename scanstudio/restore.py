@@ -316,15 +316,9 @@ def find_gutter(img: np.ndarray):
     y en el otro; box: caja del libro normalizada (x0, y0, x1, y1); conf: True si hay indicios claros
     (si no, se propone el centro)."""
     small = _small_bgr(img)
-    H, W = small.shape[:2]
     quad, mask = _book_quad(small)
     # el libro, enderezado y recortado (así el lomo queda recto aunque el libro esté torcido en la cama)
-    qp = quad * [W - 1, H - 1]
-    rw = int(max(8, np.linalg.norm(qp[1] - qp[0]), np.linalg.norm(qp[2] - qp[3])))
-    rh = int(max(8, np.linalg.norm(qp[3] - qp[0]), np.linalg.norm(qp[2] - qp[1])))
-    M = cv2.getPerspectiveTransform(qp.astype(np.float32),
-                                    np.float32([[0, 0], [rw - 1, 0], [rw - 1, rh - 1], [0, rh - 1]]))
-    reg = cv2.warpPerspective(small, M, (rw, rh), flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE)
+    reg = _book_region(small, quad)
     rh, rw = reg.shape[:2]
     ratio = max(rw, rh) / max(1, min(rw, rh))
     axes = ["v" if rw >= rh else "h"] if ratio >= 1.15 else ["v", "h"]
@@ -361,6 +355,81 @@ def find_gutter(img: np.ndarray):
     q = [[float(x), float(y)] for x, y in quad]
     box = (min(p[0] for p in q), min(p[1] for p in q), max(p[0] for p in q), max(p[1] for p in q))
     return {"axis": axis, "a": float(a), "b": float(b), "box": box, "quad": q, "conf": bool(conf)}
+
+
+def _book_region(small, quad):
+    """El contorno del libro (TL, TR, BR, BL normalizado) enderezado y recortado de la imagen reducida."""
+    H, W = small.shape[:2]
+    qp = np.asarray(quad, np.float64) * [W - 1, H - 1]
+    rw = int(max(8, np.linalg.norm(qp[1] - qp[0]), np.linalg.norm(qp[2] - qp[3])))
+    rh = int(max(8, np.linalg.norm(qp[3] - qp[0]), np.linalg.norm(qp[2] - qp[1])))
+    M = cv2.getPerspectiveTransform(qp.astype(np.float32),
+                                    np.float32([[0, 0], [rw - 1, 0], [rw - 1, rh - 1], [0, rh - 1]]))
+    return cv2.warpPerspective(small, M, (rw, rh), flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE)
+
+
+SPINE_VALLEY, SPINE_STEP, SINGLE_CROSSINGS, SINGLE_BLANK = 35.0, 12.0, 4, 0.015
+
+
+def single_page(img, g=None):
+    """¿Hay UNA sola página sobre la cama (p. ej. la portada o la contraportada) aunque se escanee como libro?
+
+    En un libro abierto el lomo se nota (sombra del pliegue o cambio de hoja) y nada lo cruza: a cada lado
+    hay un margen interior. En una sola hoja no hay pliegue y el contenido (título, marco, renglones) pasa de
+    un lado a otro de la línea donde se cortaría. Devuelve (es_una, datos)."""
+    g = g or find_gutter(img)
+    small = _small_bgr(img)
+    reg = _book_region(small, g_quad(g))
+    if g["axis"] == "h":
+        reg = cv2.transpose(reg)
+    h, w = reg.shape[:2]
+    info = {"conf": bool(g.get("conf"))}
+    if w < 60 or h < 60:
+        return False, info
+    c = int(np.clip((g["a"] + g["b"]) / 2, 0.05, 0.95) * (w - 1))
+    _sc, valley, step, _gap = _gutter_scores(reg, "v")
+    i = min(len(valley) - 1, c)
+    info["valley"], info["step"] = float(valley[i]), float(step[i])
+    # trazos que cruzan la línea (sin contar la línea del pliegue, que la recorre casi entera)
+    gray = cv2.cvtColor(reg, cv2.COLOR_BGR2GRAY)
+    bs = max(15, (w // 25) | 1)
+    ink = (gray.astype(np.float32) < cv2.blur(gray, (bs, bs)).astype(np.float32) - 18).astype(np.uint8)
+    ink = ink[int(0.06 * h):int(0.94 * h)]
+    d = max(2, int(0.008 * w))
+    x0 = max(0, c - 4 * d)
+    strip = np.ascontiguousarray(ink[:, x0:c + 4 * d + 1])
+    xs = c - x0
+    n, _lab, st, _ = cv2.connectedComponentsWithStats(strip, connectivity=8)
+    crossings = sum(1 for k in range(1, n) if st[k, 0] <= xs - d and st[k, 0] + st[k, 2] >= xs + d
+                    and st[k, 4] >= 6 and st[k, 3] < 0.5 * strip.shape[0])
+    info["crossings"] = int(crossings)
+    # franja en blanco alrededor de la línea: en un libro son los dos márgenes interiores (ancha); dentro de
+    # una hoja, sólo el espacio entre dos renglones o columnas (estrecha)
+    dens = cv2.blur(ink.mean(axis=0).astype(np.float32).reshape(1, -1), (max(3, d), 1)).ravel()
+    core = dens[int(0.1 * w):int(0.9 * w)]
+    ref = float(np.percentile(core, 75)) if core.size else 0.0
+    if ref > 0.01:
+        texty = dens > 0.35 * ref
+        e = max(2, int(0.02 * w))  # (sin la franja del propio pliegue: su sombra cuenta como «tinta»)
+        lft = np.flatnonzero(texty[:max(0, c - e)][::-1])
+        rgt = np.flatnonzero(texty[c + e:])
+        lw = int(lft[0]) if lft.size else max(0, c - e)
+        rw_ = int(rgt[0]) if rgt.size else max(0, w - c - e)
+        info["blank"] = float((lw + rw_) / w)
+    else:
+        info["blank"] = 1.0  # (casi sin texto)
+    spine = info["valley"] >= SPINE_VALLEY or info["step"] >= SPINE_STEP
+    single = not spine and (crossings >= SINGLE_CROSSINGS or not g.get("conf") or info["blank"] < SINGLE_BLANK)
+    return bool(single), info
+
+
+def single_page_quad(img, g):
+    """Contorno de la hoja suelta (TL, TR, BR, BL normalizado), ajustado a su borde."""
+    q = g_quad(g)
+    if np.allclose(q, FULL_Q, atol=1e-3):
+        return [[float(x), float(y)] for x, y in q]
+    q = refine_page_quad(img, q)
+    return [[float(x), float(y)] for x, y in np.asarray(q)]
 
 
 def _small_bgr(img, side=1000):

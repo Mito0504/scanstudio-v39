@@ -661,7 +661,8 @@ def _faces_score(bgr):
 
 
 def _text_score(gray, exe, lang):
-    """Palabras reconocidas con confianza ≥ 60 (ponderadas por longitud) en una orientación."""
+    """Palabras reconocidas con confianza ≥ 60 (ponderadas por longitud) en una orientación. Sólo cuentan las
+    palabras horizontales: Tesseract también lee renglones verticales (en la vista girada al revés)."""
     import os
     import subprocess
     import tempfile
@@ -677,7 +678,7 @@ def _text_score(gray, exe, lang):
             c = line.split("\t")
             if len(c) >= 12 and c[11].strip():
                 word = c[11].strip()
-                if float(c[10]) >= 60 and sum(ch.isalpha() for ch in word) >= 3:
+                if float(c[10]) >= 60 and sum(ch.isalpha() for ch in word) >= 3 and int(c[8]) >= int(c[9]):
                     s += float(c[10]) * len(word)
         return s
     except Exception:  # noqa: BLE001
@@ -770,11 +771,23 @@ def auto_orientation(img, dpi=None):
     t = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else gray
     t, _ = downscale(t, 2400)
     t = np.ascontiguousarray(t)
-    txt = {k: _text_score(t if k == 0 else cv2.rotate(t, _ROT_CODES[k]), exe, lang) for k in (0, 90, 180, 270)}
-    best = max(txt, key=txt.get)
-    others = max(v for k, v in txt.items() if k != best)
-    if txt[best] >= 1500 and txt[best] >= 2.0 * others:
-        return best, "texto"
+    views = [t]
+    if img.ndim == 3 and img.shape[2] >= 3:
+        # papel de color (p. ej. una tapa roja): en gris el texto negro pierde contraste; en el canal más claro
+        # de cada punto el papel queda casi blanco y la tinta sigue oscura
+        v = to_uint8(np.ascontiguousarray(img[..., :3].max(axis=2)))
+        v = cv2.resize(v, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else v
+        views.append(np.ascontiguousarray(downscale(v, 2400)[0]))
+    total = {k: 0.0 for k in (0, 90, 180, 270)}
+    for t in views:  # las lecturas de las dos vistas se suman
+        for k in total:
+            total[k] += _text_score(t if k == 0 else cv2.rotate(t, _ROT_CODES[k]), exe, lang)
+        best = max(total, key=total.get)
+        others = max(v for k, v in total.items() if k != best)
+        if total[best] >= 1500 and total[best] >= 2.0 * others:
+            return best, "texto"
+        if total[best] >= 600 and others <= 0.15 * total[best]:  # poco texto (p. ej. una tapa), pero sólo derecho
+            return best, "texto"
     return 0, ""
 
 

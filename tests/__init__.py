@@ -22,6 +22,9 @@ os.environ.setdefault("SCANSTUDIO_DICT_DIR", __import__("tempfile").mkdtemp(pref
 os.environ.setdefault("SCANSTUDIO_SERIES_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_serie_"))
 # ni el registro de diagnóstico (registro.txt)
 os.environ.setdefault("SCANSTUDIO_LOG_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_registro_"))
+# ni la biblioteca y galería del usuario (base de datos y carpeta de la galería)
+os.environ.setdefault("SCANSTUDIO_CATALOG_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_catalogo_"))
+os.environ.setdefault("SCANSTUDIO_GALLERY_DIR", __import__("tempfile").mkdtemp(prefix="scanstudio_galeria_"))
 
 
 def _auto_accept_save_dialog():
@@ -33,6 +36,12 @@ def _auto_accept_save_dialog():
     except Exception:  # noqa: BLE001 - pruebas sin interfaz
         return
     save_dialog.SaveDialog.exec = lambda self: QDialog.Accepted
+    # «Datos del libro» al empezar un libro: «Sin datos» (test_book_info la prueba de verdad)
+    from scanstudio.gui import book_dialog
+    book_dialog.BookInfoDialog.exec = lambda self: QDialog.Rejected
+    # «Imágenes encontradas en las páginas»: «Ahora no» (test_figures la prueba de verdad)
+    from scanstudio.gui import figures_dialog
+    figures_dialog.FiguresDialog.exec = lambda self: QDialog.Rejected
 
 
 _auto_accept_save_dialog()

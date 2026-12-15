@@ -195,6 +195,10 @@ o con ◀ ▶ / «Invertir», y pulse «Terminar y crear PDF» (con OCR si está
 mismo libro hasta pulsar **«Terminar libro y crear PDF»**. La serie se guarda sola en disco: con «Pausar», al
 cerrar ScanStudio o tras un corte, queda pendiente y al volver a abrir (o al escanear el libro, o con F8) se ofrece
 **continuarla**, dejarla para más tarde o descartarla.
+Si sobre la cama hay **una sola hoja** (la portada, la contraportada o una hoja suelta) no se divide: se reconoce
+porque no hay lomo (ni sombra del pliegue ni cambio de hoja) y el contenido —título, marco, renglones— pasa por
+el centro sin margen interior. Sale recortada a su borde y derecha (también tapas de color). Si en algún caso eran
+dos páginas, «Dividir páginas» las separa.
 
 ### Texto reconocido (OCR): revisar y corregir
 
@@ -225,6 +229,39 @@ deducir con fiabilidad y se deja como está (el recorte por contorno ya las deja
   (también con «Cama completa» o «Tamaño de papel»): sólo se escanea lo que queda dentro, y tarda menos.
 - Detección automática de bordes / tamaño de papel predefinido: se desactivan antes de cada escaneo.
 - Transferencia: por memoria en franjas (la «nativa» falla con imágenes de 4800 ppp).
+
+### Datos del libro e imágenes dentro de las páginas
+Al empezar un libro («En serie») se piden **título, autor, editorial y fecha**: van en los metadatos del PDF y de
+cada página, el PDF se llama «Título - Autor» y se añaden las **dimensiones medias** de las páginas escaneadas.
+
+Tras cada escaneo de un libro se buscan **fotografías, grabados e ilustraciones** en las páginas (modelo de
+maquetación PP-DocLayoutV3 de PaddleOCR, también lee el pie «Fig. 3. …»). Si hay alguna, se ofrece extraerlas:
+se elige la calidad (300–2400 ppp) y se vuelve a escanear **sólo la zona donde están, en una única pasada** para
+todas. Cada imagen se guarda como master (PDF + JPEG XL) y producción (PNG) en
+`Galería\Libros\<Título - Autor>`, con los datos del libro del que sale. «Extraer imágenes» (Ctrl+Shift+E) lo
+hace con la página seleccionada (recortando de ella).
+
+## Biblioteca y Galería (Ctrl+B / Ctrl+G)
+Una ventana al estilo de Fotos de iOS:
+- **Fotos, Favoritas, Recientes**: cuadrícula de miniaturas cuadradas (tamaño ajustable); doble clic abre la
+  imagen a pantalla completa (← → para pasar, «ⓘ» para sus datos, ♥ favorita). Abajo: **Calidades** (todos sus
+  archivos), **Ver master file** y **Demás versiones**.
+- **Personas**: los rostros se detectan (YuNet) y se reconocen (SFace) en el equipo; los parecidos se agrupan, se
+  les pone nombre y las fotos nuevas se sugieren solas. Cada persona tiene su galería y sus categorías
+  (políticos, diplomáticos, presidentes, comerciantes…).
+- **Lugares** («País, Provincia, Ciudad», con coordenadas exactas y mapa), **Vistas**, **Fechas** (por año),
+  **Medios** (fotografía, documento, pintura, grabado, litografía, mapa, postal…) y **Categorías**, como álbumes.
+- **Libros**: portada, datos, PDF, transcripción (.md), «Ver imágenes» extraídas y editar datos (los cambios se
+  escriben en el PDF, la transcripción y todas las imágenes sacadas del libro).
+- **Carpetas**: cada carpeta de la galería es una carpeta real del disco. **Importar** imágenes sueltas o carpetas
+  enteras (se conservan las subcarpetas; se copian, los originales no se tocan).
+- Cada imagen tiene un **código único** (IMG-000123; libros LIB-0001). El buscador encuentra por código, título,
+  personas, lugar, grabador, estudio, editorial, procedencia, libro, categoría…
+- **Versiones**: copias iguales o la misma foto en otra calidad se detectan (huella perceptiva + puntos
+  característicos), se enlazan solas si son idénticas y, si sólo se parecen, se proponen en «Posibles repetidas».
+  La principal es la de mejor calidad.
+- Los datos (autor, fecha, personas, grabador, estudio, editorial, «imagen sacada de», medio, lugar…) se guardan
+  también dentro de los archivos (XMP).
 
 ## Originales antiguos
 
@@ -330,5 +367,5 @@ Windows ya trae PaddleOCR PP-OCRv5 (RapidOCR + ONNX Runtime, Apache-2.0); desde 
 ## Licencia
 
 ScanStudio V39 es software libre bajo la **GNU General Public License v3.0** (ver [LICENSE](LICENSE)).
-Incluye el modelo de detección de caras YuNet de OpenCV Zoo (licencia MIT) y los modelos PP-OCRv5 de PaddleOCR con RapidOCR y ONNX Runtime (Apache-2.0 / MIT). Epson y Perfection son marcas de
+Incluye los modelos de caras YuNet (MIT) y SFace (Apache-2.0) de OpenCV Zoo, el de maquetación PP-DocLayoutV3 de PaddleOCR con RapidLayout (Apache-2.0) y los modelos PP-OCRv5 de PaddleOCR con RapidOCR y ONNX Runtime (Apache-2.0 / MIT). Epson y Perfection son marcas de
 Seiko Epson Corporation; este proyecto no está afiliado a Epson.

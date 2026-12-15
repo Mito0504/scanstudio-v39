@@ -263,10 +263,17 @@ def _crop_scan(img, mode, warn="", progress=None, quads=None):
 
 def _crop_scan_q(img, mode, warn="", progress=None, quads=None):
     if mode == "book":
-        from ..restore import split_spread_q
+        from ..restore import find_gutter, single_page, single_page_quad, split_spread_q
         if progress:
             progress("Buscando el lomo del libro…")
-        pages, g, qs = split_spread_q(img)
+        g = find_gutter(img)
+        one, _why = single_page(img, g)
+        if one:  # una hoja sola (portada, contraportada…): no se divide
+            q = single_page_quad(img, g)
+            return [processing.extract_quad(img, q, inset_px=0)], \
+                (warn + " Libro: una sola página (sin lomo; p. ej. la portada), no se dividió. Si eran dos, "
+                 "use «Dividir páginas».").strip(), [("src", q)]
+        pages, g, qs = split_spread_q(img, g)
         sid = uuid.uuid4().hex
         how = (f"lomo {'vertical' if g['axis'] == 'v' else 'horizontal'}" if g["conf"] else
                "lomo poco visible: dividido por el centro")
@@ -330,7 +337,7 @@ def save_production(master_paths, img, dpi, max_side, meta=None, by_type=False):
 
 
 def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress=None, doc_meta=None,
-             production=None):
+             production=None, doc_name=None):
     """items: lista de (raw, adj, color, dpi, color_ref, meta). formats: lista de formatos.
     ocr: None o dict(engine, lang, sidecar). Devuelve una lista de rutas por página.
     production: None o dict(max_side): los archivos guardados son los «master» (nombre_master, palabra clave
@@ -409,7 +416,8 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
         del out
     if pdf_single:
         check_cancel()
-        path = export.next_filename(folder, pattern, ".pdf")
+        path = (export.named_file(folder, doc_name, [".pdf", ".md", ".txt"]) if doc_name
+                else export.next_filename(folder, pattern, ".pdf"))
         if progress:
             progress("Generando PDF…", 0.5)
         if ocr and any(isinstance(c, export.HugePage) for c in compressed):
@@ -431,8 +439,46 @@ def save_job(items, folder, pattern, formats, quality, pdf_single, ocr, progress
                                 ("no se encontró texto" if "few characters" in str(e).lower() else str(e)[:80]) + ")")
         else:
             export.save_pdf(path, compressed, quality, meta=doc_meta)
+        try:  # editorial, fecha, dimensiones… (y XMP) en las propiedades del PDF
+            export.set_pdf_details(path, doc_meta)
+        except Exception as e:  # noqa: BLE001  (el PDF ya está guardado: sólo se avisa)
+            problems.append(f"No se pudieron completar los datos del PDF ({str(e)[:80]})")
         result = [[path] for _ in items]
     return {"paths": result, "problems": problems, "ocr": ocr_res, "ocr_pdf": ocr_pdf}
+
+
+def detect_figures_job(imgs, progress=None):
+    """Imágenes dentro de cada página (y el texto de su pie). Devuelve [(índice, [figuras])] sólo con las que
+    tienen alguna."""
+    from .. import figures
+    out = []
+    for k, img in enumerate(imgs):
+        if progress:
+            progress(f"Buscando imágenes en la página {k + 1} de {len(imgs)}…")
+        figs = figures.detect(img)
+        for f in figs:
+            f["caption"] = figures.caption_text(img, f.get("caption_box"))
+            h, w = img.shape[:2]
+            x0, y0, x1, y1 = f["box"]
+            f["thumb"] = np.ascontiguousarray(img[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)])
+        if figs:
+            out.append((k, figs))
+    return out
+
+
+def crop_figures_job(items, progress=None):
+    """Sin volver a escanear: cada imagen recortada de su página. items: [{"page_img", "box", ...}]."""
+    from .. import figures
+    out = []
+    for it in items:
+        img = it["page_img"]
+        h, w = img.shape[:2]
+        x0, y0, x1, y1 = it["box"]
+        m = max(4, int(0.01 * max(h, w)))
+        X0, Y0 = int(x0 * w), int(y0 * h)
+        c = np.ascontiguousarray(img[max(0, Y0 - m):min(h, int(y1 * h) + m), max(0, X0 - m):min(w, int(x1 * w) + m)])
+        out.append((figures.tighten(c, min(m, X0, Y0)) if min(X0, Y0) >= 2 else c, it))
+    return out
 
 
 def ocr_page_job(raw, adj, color, dpi, ref, lang, progress=None):
@@ -1131,6 +1177,10 @@ class MainWindow(QMainWindow):
 
         self.a_home = act("Inicio", "Alt+Home", self._show_home, "fit",
                           "Menú principal: elegir qué hacer (escanear, libro, convertir, editar…)")
+        act("Biblioteca", "Ctrl+B", lambda: self._open_library("library"), "pdf",
+            "Todos los libros escaneados: datos, PDF, transcripción e imágenes extraídas")
+        act("Galería", "Ctrl+G", lambda: self._open_library("gallery"), "open",
+            "Todas las imágenes: carpetas, búsqueda (también por código), personas, lugares, versiones")
         tb.addSeparator()
         self.a_preview = act("Vista previa", "F5", self._preview, "preview")
         self.a_scan = act("Escanear", "F6", self._scan, "scan")
@@ -1160,6 +1210,10 @@ class MainWindow(QMainWindow):
                                "Separar una página doble (libro abierto) en dos, moviendo a mano la línea del "
                                "lomo. Sirve para escaneos y para archivos importados; en páginas ya separadas "
                                "permite mover la división.")
+        self.a_figures = act("Extraer imágenes", "Ctrl+Shift+E", self._extract_figures_current, "crop",
+                             "Busca fotografías, grabados e ilustraciones en la página seleccionada y guarda cada "
+                             "una por separado (master + producción). Tras escanear un libro se buscan solas y, "
+                             "si el libro sigue en la cama, se vuelve a escanear sólo su zona con más calidad.")
         tb.addSeparator()
         self.a_undo = act("", "Ctrl+Z", self._undo_action, "undo", "Deshacer")
         self.a_redo = act("", "Ctrl+Y", self._redo_action, "redo", "Rehacer")
@@ -2585,6 +2639,7 @@ class MainWindow(QMainWindow):
         if b is None or self._busy_flag:
             return
         self._scan_single = None
+        self._last_scan = None
         mode = self.area_cb.currentData()
         if mode == "book" and self.book_series_chk.isChecked() and self.series is None and \
                 not getattr(self, "_series_later", False):
@@ -2630,6 +2685,10 @@ class MainWindow(QMainWindow):
                            on_progress=self._progress)
             return
         self._set_busy(True, "Escaneando…")
+        bw, bh = self._bed_mm()
+        # de qué zona de la cama sale cada página (para volver a escanear sólo una imagen de ella)
+        self._last_scan = {"area": req.area_mm or (0.0, 0.0, bw, bh), "backend": b, "mode": mode,
+                           "color": req.color, "bed": (bw, bh)}
         self._scan_single = (mode, req.color != "color_fast")  # sólo un escaneo de una pasada se puede reanudar
         self._scan_quads = self._quads_in_area(req.area_mm)
         self.tasks.run(scan_job, b, req, mode, self.orient_chk.isChecked(), on_done=self._scan_done,
@@ -2828,6 +2887,12 @@ class MainWindow(QMainWindow):
                 return self._series_resume()
             if choice != "discard":
                 return False
+        self.book_info = {}
+        if kind == "book":
+            from .book_dialog import BookInfoDialog
+            dlg = BookInfoDialog(self, {}, first=True)
+            if dlg.exec() == QDialog.Accepted:
+                self.book_info = dlg.info()
         self.series, self.series_kind = [], kind
         self.series_started = None
         self.series_bar.icon.setPixmap(theme.icon("series", self.t["accent"], 20).pixmap(20, 20))
@@ -2842,10 +2907,13 @@ class MainWindow(QMainWindow):
         self.series = [p for p in self.series if self._item_for(p) is not None]  # quitar las eliminadas
         n = len(self.series)
         if self.series_kind == "book":
+            from html import escape as _esc
+            title = getattr(self, "book_info", {}).get("title")
             self.series_bar.show_message(
-                f"<b>Libro en serie · {n} pág.</b><br><span style='color:gray'>Se guarda solo; puede "
-                "continuarlo después.</span>",
-                f"Escanear págs. {n + 1}–{n + 2}", "Terminar libro y crear PDF")
+                (f"<b>«{_esc(title)}»</b> · " if title else "<b>Libro en serie</b> · ") + f"<b>{n} pág.</b>"
+                "<br><span style='color:gray'>Se guarda solo; puede continuarlo después.</span>",
+                f"Escanear págs. {n + 1}–{n + 2}", "Terminar libro y crear PDF",
+                extras=[("Datos del libro…", self._edit_book_info)])
         else:
             self.series_bar.show_message(
                 f"<b>Escaneo en serie</b> · {n} página{'s' if n != 1 else ''}. Coloque la siguiente página y pulse "
@@ -2892,7 +2960,8 @@ class MainWindow(QMainWindow):
         else:
             self._series_store(pages)
         try:
-            d = store.write_manifest(self.series_kind, [self._series_entry(p) for p in pages], self.series_started)
+            d = store.write_manifest(self.series_kind, [self._series_entry(p) for p in pages], self.series_started,
+                                     info=getattr(self, "book_info", None) or None)
             self.series_started = d["started"]
         except OSError as e:
             self._status(f"No se pudo guardar la serie para continuarla después: {e}")
@@ -2910,13 +2979,96 @@ class MainWindow(QMainWindow):
         for p in pages:
             p.series_paused = True  # hasta que el PDF esté guardado, la serie sigue en disco
 
+        doc_meta = doc_name = None
+        if self.series_kind == "book":
+            from .book_dialog import average_size_mm, file_name, page_meta, size_text
+            info = getattr(self, "book_info", {}) or {}
+            doc_meta = dict(pages[0].meta, **page_meta(info))
+            size = average_size_mm([(p.raw, p.dpi) for p in pages])
+            if size:
+                doc_meta["dimensions"] = size_text(size)
+            doc_name = file_name(info)
+
+        kind = self.series_kind
+        info = dict(getattr(self, "book_info", {}) or {})
+
         def done():
             store.clear()  # PDF guardado: la serie ya no hace falta
             for p in pages:
                 p.series_paused = False
+            if kind == "book":
+                self._register_book(pages, info, (doc_meta or {}).get("dimensions", ""))
             self._status(f"{'Libro terminado' if self.series_kind == 'book' else 'Serie terminada'}: PDF de "
                          f"{len(pages)} páginas guardado.")
-        self._export_pdf(pages, after=done)
+        self._export_pdf(pages, after=done, doc_meta=doc_meta, doc_name=doc_name)
+
+    def _open_library(self, tab="gallery"):
+        from .library_window import LibraryWindow
+        w = getattr(self, "_library_win", None)
+        if w is None:
+            w = self._library_win = LibraryWindow(None, tab)
+            w.setWindowIcon(self.windowIcon())
+        else:
+            w.show_tab(tab)
+        w.show()
+        w.raise_()
+        w.activateWindow()
+
+    def _register_images(self, paths, pages):
+        """Las imágenes recién guardadas pasan a la Galería (en segundo plano)."""
+        items = []
+        for k, p in enumerate(pages):
+            files = [f for f in (paths[k] if k < len(paths) else []) if f]
+            if any(os.path.splitext(f)[1].lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".jxl",
+                                                       ".jp2") for f in files):
+                items.append((files, dict(p.meta or {}), p.dpi))
+        if not items:
+            return
+
+        def job(progress=None):
+            from .. import catalog
+            for files, meta, dpi in items:
+                known = catalog.db().execute("SELECT id FROM images WHERE files LIKE ?",
+                                             ("%" + json.dumps(files[0])[1:-1].replace("%", "") + "%",)).fetchone()
+                if known:  # (se volvió a guardar encima: se actualiza su miniatura)
+                    continue
+                catalog.add_image_files(files, meta, dpi)
+        self.tasks.run(job, on_error=lambda m: self._status(f"Galería: no se pudo registrar ({m})"))
+
+    def _register_book(self, pages, info, dimensions=""):
+        """El libro terminado pasa a la Biblioteca (con su PDF, su transcripción y su portada)."""
+        pdf = getattr(pages[0], "saved_path", None)
+        if not pdf or not pdf.lower().endswith(".pdf"):
+            return
+        base = os.path.splitext(pdf)[0]
+        md = base + ".md" if os.path.isfile(base + ".md") else None
+        txt = base + ".txt" if os.path.isfile(base + ".txt") else None
+        try:
+            from .. import catalog
+            from ..imgio import downscale, to_uint8
+            cover = to_uint8(downscale(pages[0].raw, 800)[0])
+            catalog.add_book(pdf, info, dimensions, len(pages), md, txt, cover=cover)
+        except Exception as e:  # noqa: BLE001  (el PDF ya está guardado)
+            from ..proc import log
+            log(f"Biblioteca: no se pudo registrar el libro: {e!r}")
+
+    def _edit_book_info(self):
+        """Corrige los datos del libro en curso (también a sus páginas ya escaneadas)."""
+        from .book_dialog import BookInfoDialog, page_meta
+        old = page_meta(getattr(self, "book_info", {}))
+        dlg = BookInfoDialog(self, getattr(self, "book_info", {}), first=False)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.book_info = dlg.info()
+        new = page_meta(self.book_info)
+        for p in self.series or []:
+            for k in old:
+                if p.meta.get(k) == old[k]:
+                    p.meta.pop(k, None)
+            p.meta.update(new)
+        if self.current in (self.series or []):
+            self.meta_panel.set(self.current.meta)
+        self._series_update()
 
     def _series_stop(self):
         """«Pausar»: la serie queda guardada en disco para continuarla después (también tras cerrar la app)."""
@@ -2993,6 +3145,7 @@ class MainWindow(QMainWindow):
             pages.append(p)
         self.series, self.series_kind = pages, d.get("kind", "series")
         self.series_started = d.get("started")
+        self.book_info = dict(d.get("info") or {})
         self.series_bar.icon.setPixmap(theme.icon("series", self.t["accent"], 20).pixmap(20, 20))
         self._series_update()
         if pages:
@@ -3141,6 +3294,12 @@ class MainWindow(QMainWindow):
         dpi, color, adj = self._scan_ctx
         self._set_busy(False, warn or f"Escaneo completado: {len(imgs)} imagen(es).")
         pages = self._new_pages(imgs, dpi, color, adj)
+        last = getattr(self, "_last_scan", None)
+        if last:
+            for p in pages:
+                o = getattr(p, "origin", None)
+                if o and "src" in o:
+                    o["area_mm"] = tuple(last["area"])
         if pages:
             self._select_page(pages[-1])
         partial = "INCOMPLETO" in (warn or "") or "se conserva lo escaneado" in (warn or "")
@@ -3153,6 +3312,10 @@ class MainWindow(QMainWindow):
         if original is not None and not partial:  # varias imágenes: la página general se guarda aparte
             self._save_original(original, dpi, color, adj, len(pages))
         if self.series is not None:
+            if self.series_kind == "book" and getattr(self, "book_info", None):
+                from .book_dialog import page_meta
+                for p in pages:
+                    p.meta.update(page_meta(self.book_info))
             self.series += pages
             self._series_store(pages)
             self._series_update()
@@ -3164,8 +3327,151 @@ class MainWindow(QMainWindow):
                                                    f"escanear.\n\n{warn}")
         else:
             self._resume_ctx = None
+            if last and last["mode"] == "book" and pages:
+                self._look_for_figures(pages, last)
         self._scan_single = None
         self._update_resume_action()
+
+    # ---------------------------------------------------------------- imágenes dentro de las páginas
+    def _look_for_figures(self, pages, scan=None):
+        """Busca (en segundo plano) imágenes en las páginas; si hay, ofrece extraerlas todas de una vez."""
+        from .. import figures
+        if not figures.available() or not self.settings.value("libro/buscar_imagenes", True, type=bool):
+            return
+        self.tasks.run(detect_figures_job, [p.raw for p in pages],
+                       on_done=lambda res: self._figures_found(pages, res, scan),
+                       on_error=lambda m: self._status(f"No se pudieron buscar imágenes en las páginas: {m}"))
+
+    def _page_number(self, p):
+        if self.series and p in self.series:
+            return self.series.index(p) + 1
+        pages = self._pages()
+        return pages.index(p) + 1 if p in pages else 0
+
+    def _figures_found(self, pages, res, scan=None, ask=True):
+        from .. import figures
+        if not res:
+            if not ask:
+                self._status("No se encontraron imágenes en la página.")
+            return
+        items = []
+        for k, figs in res:
+            p = pages[k]
+            if self._item_for(p) is None:
+                continue
+            o = getattr(p, "origin", None) or {}
+            for j, f in enumerate(figs, 1):
+                rect = figures.page_box_to_bed(o, f["box"], bed_mm=(scan or {}).get("bed")) if scan else None
+                items.append({"page": p, "page_no": self._page_number(p), "n": j, "box": f["box"], "rect": rect,
+                              "rot": o.get("rot", 0), "skew": o.get("skew", 0.0), "caption": f.get("caption", ""),
+                              "kind": f.get("kind", "imagen"), "thumb": f["thumb"], "page_img": p.raw})
+        if not items:
+            return
+        # volver a escanear sólo si el libro sigue en la cama: el escáner libre y nada escaneado después
+        rescan = bool(scan) and all(it["rect"] for it in items) and not self._busy_flag \
+            and getattr(self, "_last_scan", None) is scan
+        s = self.settings
+        dpi = int(s.value("libro/imagenes_ppp", 600))
+        descreen = s.value("libro/imagenes_trama", True, type=bool)
+        if ask and not s.value("libro/imagenes_siempre", False, type=bool):
+            from .figures_dialog import FiguresDialog
+            texts = [f"Pág. {it['page_no']} · {it['kind']} {it['n']}" + (f": {it['caption'][:40]}" if it["caption"]
+                                                                          else "") for it in items]
+            dlg = FiguresDialog(self, [(it["thumb"], t) for it, t in zip(items, texts)], dpi, descreen, rescan)
+            if dlg.exec() != QDialog.Accepted:
+                self._status(f"{len(items)} imagen(es) encontradas en las páginas; no se extrajeron.")
+                return
+            items = [items[k] for k in dlg.selected()]
+            dpi, descreen = dlg.dpi_cb.currentData(), dlg.descreen_chk.isChecked()
+            s.setValue("libro/imagenes_ppp", dpi)
+            s.setValue("libro/imagenes_trama", descreen)
+            if dlg.always_chk.isChecked():
+                s.setValue("libro/imagenes_siempre", True)
+            if not items:
+                return
+            rescan = rescan and getattr(self, "_last_scan", None) is scan and not self._busy_flag
+        ctx = {"descreen": descreen, "dpi": dpi if rescan else None}
+        if rescan:
+            self._set_busy(True, f"Extrayendo {len(items)} imagen(es): escaneando sólo su zona…")
+            self.tasks.run(figures.extract_job, scan["backend"], items, dpi,
+                           "color" if scan.get("color") != "gray" else "gray",
+                           on_done=lambda out: self._figures_extracted(out, ctx), on_error=self._error,
+                           on_progress=self._progress)
+        else:
+            self._set_busy(True, f"Extrayendo {len(items)} imagen(es) de las páginas…")
+            self.tasks.run(crop_figures_job, items, on_done=lambda out: self._figures_extracted(out, ctx),
+                           on_error=self._error, on_progress=self._progress)
+
+    def _extract_figures_current(self):
+        """«Extraer imágenes» de la página seleccionada (recortadas de ella, sin volver a escanear)."""
+        p = self.current
+        if p is None or self._busy_flag:
+            if p is None:
+                self._status("Seleccione en el lote la página de la que quiere extraer las imágenes.")
+            return
+        from .. import figures
+        if not figures.available():
+            QMessageBox.information(self, APP_NAME, "Falta el modelo de detección de imágenes (PP-DocLayout).")
+            return
+        self._set_busy(True, "Buscando imágenes en la página…")
+
+        def done(res):
+            self._set_busy(False, "")
+            self._figures_found([p], res, None, ask=True)
+        self.tasks.run(detect_figures_job, [p.raw], on_done=done, on_error=self._error, on_progress=self._progress)
+
+    def _figures_extracted(self, out, ctx):
+        self._set_busy(False, "")
+        if not out:
+            self._status("No se pudo recortar ninguna imagen.")
+            return
+        from .. import export
+        from .book_dialog import file_name, page_meta, safe_name
+        info = dict(getattr(self, "book_info", {}) or {})
+        from .. import catalog
+        book = file_name(info) or "Imágenes extraídas"
+        # dentro de la Galería: Libros\<Título - Autor> (carpeta de la galería y del disco a la vez)
+        folder = os.path.join(catalog.root(), "Libros", safe_name(book))
+        os.makedirs(folder, exist_ok=True)
+        formats = ["pdf", "jxl" if export.jxl_available() else "tiff"]
+        adj = v39.default_adjustments()
+        adj["descreen"] = bool(ctx.get("descreen"))
+        groups = {}
+        for img, it in out:
+            p = it["page"]
+            meta = {k: v for k, v in (p.meta or {}).items() if k in ("people", "place", "rights")}
+            ref = "«" + info["title"] + "»" if info.get("title") else "libro sin título"
+            extra = ", ".join(x for x in (info.get("author"), info.get("publisher"), info.get("date")) if x)
+            meta["source"] = f"{ref}{' — ' + extra if extra else ''}, pág. {it['page_no']}"
+            meta["title"] = it["caption"] or f"{info.get('title') or 'Libro'}, pág. {it['page_no']}, " \
+                                              f"{it['kind']} {it['n']}"
+            if it["caption"]:
+                meta["description"] = "Pie de imagen: " + it["caption"]
+            meta["keywords"] = "imagen de libro"
+            meta.update({"book_" + k: v for k, v in info.items()})
+            meta["book_page"] = str(it["page_no"])
+            pdpi = ctx.get("dpi") or p.dpi
+            name = safe_name(f"{book} - pág. {it['page_no']:03d} - {it['kind']} {it['n']}")
+            groups.setdefault(name, []).append((img, dict(adj), p.color if p.color != "bw" else "gray", pdpi, None,
+                                                meta))
+        for name, items in groups.items():
+            self._bg_save(save_job, items, folder, name.replace("{", "(").replace("}", ")"), formats,
+                          self.quality_sp.value(), False, None, label=f"imagen «{name}»",
+                          production=self._production() or {"max_side": 3840},
+                          on_done=lambda res, items=items: self._figures_saved(res, items))
+        self._status(f"{len(out)} imagen(es) extraída(s); guardando en {folder}…")
+
+    def _figures_saved(self, res, items):
+        paths = res.get("paths") if isinstance(res, dict) else res
+        try:
+            from .. import catalog
+            for files, it in zip(paths or [], items):
+                catalog.add_image_files(files, it[5], it[3])
+        except Exception as e:  # noqa: BLE001  (las imágenes ya están guardadas)
+            from ..proc import log
+            log(f"Catálogo: no se pudieron registrar imágenes extraídas: {e!r}")
+        probs = res.get("problems") if isinstance(res, dict) else None
+        self._status("Imagen extraída y guardada (master + producción)." + (" " + "; ".join(probs) if probs else ""))
 
     def _save_original(self, img, dpi, color, adj, n):
         """Guarda la página general (sin recortar) en «<carpeta>\\Originales», con los mismos formatos."""
@@ -4026,7 +4332,7 @@ class MainWindow(QMainWindow):
     def _formats(self):
         return [k for k, cb in self.format_checks.items() if cb.isChecked()]
 
-    def _export_pdf(self, pages=None, after=None):
+    def _export_pdf(self, pages=None, after=None, doc_meta=None, doc_name=None):
         pages = pages if pages else self._pages()
         if not pages:
             QMessageBox.information(self, APP_NAME, "El lote está vacío.")
@@ -4037,7 +4343,7 @@ class MainWindow(QMainWindow):
         self._bg_save(save_job, self._items(pages), folder, self.pattern_edit.text(), ["pdf"], self.quality_sp.value(),
                       True, self._ocr_opts(pages), label=f"PDF de {len(pages)} páginas",
                       on_done=lambda paths: self._saved(paths, pages, False, True, after=after),
-                      doc_meta=dict(pages[0].meta))
+                      doc_meta=dict(doc_meta if doc_meta is not None else pages[0].meta), doc_name=doc_name)
 
     # ---------------------------------------------------------------- guardado en segundo plano
     _bg_queue = None
@@ -4187,6 +4493,12 @@ class MainWindow(QMainWindow):
         except Exception as e:  # noqa: BLE001  (el registro nunca impide guardar)
             from ..proc import log
             log(f"No se pudo actualizar el registro de procesados: {e!r}")
+        if not single and not any(getattr(p, "block_dest", None) for p in pages):
+            try:
+                self._register_images(paths, pages)
+            except Exception as e:  # noqa: BLE001  (la galería nunca impide guardar)
+                from ..proc import log
+                log(f"Galería: {e!r}")
         flat = sorted({x for group in paths for x in group})
         exts = sorted({os.path.splitext(x)[1].upper().lstrip(".") for x in flat})
         msg = (f"Guardado: {flat[0]}" if len(flat) == 1 else
