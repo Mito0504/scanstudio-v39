@@ -156,8 +156,13 @@ def _paper_mask(small_bgr):
     uniform = [k for k, v in strips.items()
                if float(np.mean(np.abs(v.reshape(-1, 3) - med[k]).sum(1) < thr_k[k])) > 0.75]
     best = []
+    # (la luz de la cama cambia de un borde a otro, por la sombra de la tapa: la luminosidad cuenta la mitad que
+    # el color; una página blanca o de color sigue siendo distinta de la cama gris)
+    def side_dist(m1, m2):
+        d = np.abs(m1 - m2)
+        return 0.5 * float(d[0]) + float(d[1]) + float(d[2])
     for k in uniform:
-        grp = [j for j in uniform if np.abs(med[j] - med[k]).sum() < max(thr_k[k], thr_k[j], 14.0)]
+        grp = [j for j in uniform if side_dist(med[j], med[k]) < max(thr_k[k], thr_k[j], 14.0)]
         if len(grp) > len(best):
             best = grp
     sides = {k: k in best and len(best) >= 2 for k in strips}

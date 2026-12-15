@@ -20,11 +20,14 @@ def check(c, msg):
     FAILS += 0 if c else 1
 
 
-def cover_on_shaded_bed(w=1700, h=2340, seed=3):
+def cover_on_shaded_bed(w=1700, h=2340, seed=3, sides_darker=False):
     rng = np.random.default_rng(seed)
-    # cama gris clara, más oscura hacia la izquierda y con sombra junto al libro
     x = np.linspace(0, 1, w, dtype=np.float32)[None, :]
-    bed = 150 + 25 * x + np.zeros((h, 1), np.float32)
+    if sides_darker:  # la tapa oscurece los bordes izquierdo y derecho (~20 puntos menos que arriba y abajo)
+        bed = (175 - 18 * np.clip((x - 0.9) / 0.06, 0, 1) - 22 * np.clip((0.1 - x) / 0.1, 0, 1)
+               + np.zeros((h, 1), np.float32))
+    else:  # cama gris clara, más oscura hacia la izquierda y con sombra junto al libro
+        bed = 150 + 25 * x + np.zeros((h, 1), np.float32)
     img = np.dstack([bed, bed, bed])
     x0, y0, x1, y1 = int(0.16 * w), int(0.14 * h), int(0.87 * w), int(0.89 * h)
     yy, xx = np.mgrid[0:h, 0:w]
@@ -45,6 +48,11 @@ def main():
     err = max(abs(q[:, 0].min() - bx0), abs(q[:, 0].max() - bx1), abs(q[:, 1].min() - by0),
               abs(q[:, 1].max() - by1))
     check(err < 0.012, f"portada sobre cama con sombra: recorte al borde de la tapa (error {err:.3f})")
+    img, (bx0, by0, bx1, by1) = cover_on_shaded_bed(sides_darker=True)
+    q = np.asarray(R.single_page_quad(img, R.find_gutter(img)))
+    err = max(abs(q[:, 0].min() - bx0), abs(q[:, 0].max() - bx1), abs(q[:, 1].min() - by0),
+              abs(q[:, 1].max() - by1))
+    check(err < 0.012, f"cama más oscura a los lados que arriba y abajo: recorte en los 4 lados (error {err:.3f})")
 
     # OCR: manchas leídas como letras por un solo modelo, y una raya del marco leída como «-»
     def w(t, b, c=90, ln=(0, 0, 0)):
