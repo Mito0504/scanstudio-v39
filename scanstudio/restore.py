@@ -166,7 +166,9 @@ def _paper_mask(small_bgr):
     bg = np.mean([med[k] for k in best], axis=0)
     spread = float(np.median([mad[k] for k in best]))
     thr = max(10.0, 4.0 * spread)
-    diff = np.abs(lab - bg).sum(axis=2)
+    # la cama no es pareja (la tapa o el grosor del libro le hacen sombra hacia un lado): el fondo esperado en
+    # cada punto se interpola de los cuatro bordes, no un único color
+    diff = np.abs(lab - _bed_field(lab, strips, best, bg)).sum(axis=2)
     gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
     # bordes finos (el canto del papel): sólo cierran huecos pequeños del contorno; el texto suelto no forma una
     # mancha (si no, una página blanca sobre cama blanca se recortaría al bloque de texto, sin márgenes)
@@ -181,6 +183,38 @@ def _paper_mask(small_bgr):
     cv2.floodFill(ff, None, (0, 0), 2)
     mask = (ff[1:-1, 1:-1] != 2).astype(np.uint8)
     return mask, sides
+
+
+def _bed_field(lab, strips, bed_sides, bg):
+    """Color esperado de la cama en cada punto (h, w, 3): interpolación de Coons entre los perfiles de los cuatro
+    bordes (mediana por posición, suavizada). Un lado que no es cama, o un tramo de borde tapado por el
+    libro, toma el color medio de la cama."""
+    h, w = lab.shape[:2]
+    prof = {}
+    for k, st in strips.items():
+        n = w if k in ("top", "bottom") else h
+        if k not in bed_sides:
+            prof[k] = np.tile(bg, (n, 1)).astype(np.float32)
+            continue
+        p = np.median(st, axis=0 if k in ("top", "bottom") else 1).astype(np.float32)  # (n, 3)
+        bad = np.abs(p - bg).sum(1) > 40.0  # el libro toca ese borde: ahí no se ve la cama
+        p[bad] = bg
+        kk = max(3, (n // 8) | 1)
+        p = np.stack([cv2.medianBlur(np.ascontiguousarray(p[:, c]).reshape(-1, 1).astype(np.uint8), 5).ravel()
+                      .astype(np.float32) if False else
+                      cv2.blur(p[:, c].reshape(1, -1), (kk, 1), borderType=cv2.BORDER_REPLICATE).ravel()
+                      for c in range(3)], 1)
+        prof[k] = p
+    u = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :, None]
+    v = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
+    T, B = prof["top"][None], prof["bottom"][None]
+    L, R = prof["left"][:, None], prof["right"][:, None]
+    tl = (T[0, 0] + L[0, 0]) / 2
+    tr = (T[0, -1] + R[0, 0]) / 2
+    bl = (B[0, 0] + L[-1, 0]) / 2
+    br = (B[0, -1] + R[-1, 0]) / 2
+    return ((1 - v) * T + v * B + (1 - u) * L + u * R
+            - ((1 - u) * (1 - v) * tl + u * (1 - v) * tr + (1 - u) * v * bl + u * v * br))
 
 
 def _big_components(mask, min_frac):
@@ -664,7 +698,7 @@ def _fold_line(inten, m, bins=48):
     return None if r is None else r[:2]
 
 
-def _edge_depth(chrom, inten, m, depth, bins=48, lum=(0.3, 1.3), sharp_check=True, ref_beyond=True):
+def _edge_depth(chrom, inten, m, depth, bins=48, lum=(0.3, 1.3), sharp_check=True, ref_beyond=True, ref_deep=False):
     """Borde «de arriba» de una página en una vista rectificada y AMPLIADA: el borde actual está en la fila m
     y por encima hay m filas de lo que rodea a la página. Para cada tramo busca, desde fuera, la primera fila
     desde la que todo es papel de esta página (mismo tono que más adentro; la luz puede variar: sombras). Ajusta
@@ -682,7 +716,7 @@ def _edge_depth(chrom, inten, m, depth, bins=48, lum=(0.3, 1.3), sharp_check=Tru
         it = inten[:D + k, x0:x1]
         lo = m + int(0.5 * (D - m))
         # color del papel: justo después de la zona de búsqueda (así no lo contamina una franja por recortar)
-        r0, r1 = (lo, min(h, D + max(8, int(0.8 * (D - m))))) if ref_beyond else (lo, D + k)
+        r0, r1 = ((D if ref_deep else lo), min(h, D + max(8, int(0.8 * (D - m))))) if ref_beyond else (lo, D + k)
         ic, ii = chrom[r0:r1, x0:x1].reshape(-1, 2), inten[r0:r1, x0:x1].ravel()
         bright = ii >= np.percentile(ii, 40)  # papel, no tinta
         if bright.sum() < 10:
@@ -788,6 +822,12 @@ def refine_page_quad(img, q, side=1400, margin=0.04, spine=None):
                         ref_beyond=not at_spine)
         if e is not None and not at_spine and abs(e[1]) > 0.035:  # más inclinado que la página: no es su borde
             e = None
+        if e is None and not at_spine:
+            # la sombra que el canto del libro echa sobre la cama puede ser más ancha: se busca hasta un 8 %
+            # adentro, con el color del papel tomado más allá de esa franja
+            e = _edge_depth(cv_, iv, m, m + 0.08 * inner, lum=(0.6, 1.25), sharp_check=False, ref_deep=True)
+            if e is not None and abs(e[1]) > 0.035:
+                e = None
         if e is None and at_spine:  # dos hojas del mismo papel: el fondo del pliegue
             e = _fold_line(iv, m)
         if e is None:

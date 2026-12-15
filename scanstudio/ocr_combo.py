@@ -386,6 +386,29 @@ def _quality(w):
     return min(1.0, max(0.3, w["c"] / 100.0))
 
 
+def _alnum(t):
+    return sum(ch.isalnum() for ch in t)
+
+
+def _is_noise(w, med_h):
+    """¿Es una mancha o un adorno leído como texto? Lo es lo corto (1-2 letras o sólo signos) que casi ningún
+    modelo vio, y lo corto mucho más alto que las letras de la página (una mancha grande, una raya del marco)."""
+    n, of = w.get("n", 1), w.get("of", 1)
+    t = w["t"].strip()
+    a = _alnum(t)
+    if not t:
+        return True
+    if of >= 3:
+        if a == 0 and n * 2 < of + 1:  # sólo signos («|», «>», «-») que no vio la mayoría
+            return True
+        if a <= 2 and n == 1:  # «p», «vs»: una sola lectura de entre varias
+            return True
+    h = w["b"][3] - w["b"][1]
+    if med_h and a <= 2 and h > 2.5 * med_h and (of < 3 or n * 2 < of + 1):
+        return True  # una «letra» mucho más alta que el texto de la página: una mancha
+    return False
+
+
 def combine(hyps, size):
     """hyps: [(nombre, peso, palabras)] (la primera da la estructura). Devuelve el resultado combinado."""
     if not hyps:
@@ -484,11 +507,27 @@ def combine(hyps, size):
         cy = (e["b"][1] + e["b"][3]) / 2
         target = next((ln for ln in out_lines if ln["b"][1] <= cy <= ln["b"][3]), None)
         if target is None:
-            target = {"b": list(e["b"]), "words": [], "par": True}
+            target = {"b": list(e["b"]), "words": [], "par": True, "_new": True}
             out_lines.append(target)
         target["words"].append(w)
         target["words"].sort(key=lambda x: x["b"][0])
         target["b"] = _union([x["b"] for x in target["words"]])
+    # una línea que sólo vieron las otras lecturas (p. ej. el autor en una portada) va en su sitio, no al final
+    new = [ln for ln in out_lines if ln.pop("_new", False)]
+    if new and prim:
+        out_lines = [ln for ln in out_lines if ln not in new]
+        for ln in sorted(new, key=lambda x: (x["b"][1] + x["b"][3]) / 2):
+            cy = (ln["b"][1] + ln["b"][3]) / 2
+            at = next((i for i, o in enumerate(out_lines) if (o["b"][1] + o["b"][3]) / 2 > cy
+                       and o["b"][0] < ln["b"][2] and ln["b"][0] < o["b"][2]), None)
+            out_lines.insert(len(out_lines) if at is None else at, ln)
+    # manchas, puntos, rayas y adornos que un modelo tomó por letras (papel viejo): fuera
+    hs = sorted(w["b"][3] - w["b"][1] for ln in out_lines for w in ln["words"] if _alnum(w["t"]) >= 3)
+    med_h = hs[len(hs) // 2] if hs else 0
+    for ln in out_lines:
+        ln["words"] = [w for w in ln["words"] if not _is_noise(w, med_h)]
+        if ln["words"]:
+            ln["b"] = _union([w["b"] for w in ln["words"]])
     if any(not ln["words"] for ln in out_lines):
         out_lines = [ln for ln in out_lines if ln["words"]]
     if not prim:  # sin estructura de la lectura principal: de arriba abajo
