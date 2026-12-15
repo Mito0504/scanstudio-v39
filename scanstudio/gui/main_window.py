@@ -2665,6 +2665,7 @@ class MainWindow(QMainWindow):
                           depth=self.depth_cb.currentData(), area_mm=self._area_mm())
         self._scan_ctx = (req.dpi, req.color, self.adjust.get())
         passes = self._zone_passes(mode, req)
+        mode = self._crop_mode(mode)
         if not self._confirm_big_scan(max(passes, key=lambda r: r.area_mm[2] if r.area_mm else 1e9)):
             return
         req.dpi = passes[0].dpi = self._scan_ctx[0]
@@ -2694,6 +2695,14 @@ class MainWindow(QMainWindow):
         self.tasks.run(scan_job, b, req, mode, self.orient_chk.isChecked(), on_done=self._scan_done,
                        on_error=self._error, on_progress=self._progress, hint=self._preview_hint(),
                        quads=self._scan_quads)
+
+    def _crop_mode(self, mode):
+        """Con un libro en curso cada escaneo es una página (o dos) del libro: se recorta y se divide
+        automáticamente aunque el área sea la cama completa o una selección (la selección sólo limita lo que se
+        escanea). Fuera de un libro, el modo elegido."""
+        if mode in ("bed", "selection") and self.series is not None and self.series_kind == "book":
+            return "book"
+        return mode
 
     # ---------------------------------------------------------------- reanudar un escaneo detenido
     _scan_single = None

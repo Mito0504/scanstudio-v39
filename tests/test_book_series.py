@@ -90,6 +90,22 @@ def main():
     d = store.load()
     check(d is not None and len(d["pages"]) == 4 and d["kind"] == "book", "la serie se guarda sola en disco")
 
+    # con el libro en curso, otro perfil cambia el área a la cama completa o a una selección: igual se recorta
+    w.area_cb.setCurrentIndex(w.area_cb.findData("bed"))
+    scan(app, w)
+    check(len(w.series) == 6 and all(p.raw.shape[1] < 0.75 * w.series[0].origin["src"].shape[1]
+                                     for p in w.series[4:]),
+          f"área «Cama completa» con el libro en curso: se recorta y divide igual ({len(w.series)} páginas)")
+    w.area_cb.setCurrentIndex(w.area_cb.findData("book"))
+    for p in w.series[4:]:  # (se quitan para que el resto de la prueba no cambie)
+        for k in range(w.batch.count()):
+            if w.batch.item(k).data(mw.Qt.UserRole) is p:
+                w.batch.takeItem(k)
+                break
+    del w.series[4:]
+    w._series_store([])
+    w._series_update()
+
     # pausa y cierre de la app: no se pierde
     w.series_bar.off_btn.click()
     check(w.series is None and not w.series_bar.isVisible() and store.load() is not None,
