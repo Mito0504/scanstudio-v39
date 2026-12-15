@@ -234,6 +234,12 @@ deducir con fiabilidad y se deja como está (el recorte por contorno ya las deja
 Al empezar un libro («En serie») se piden **título, autor, editorial y fecha**: van en los metadatos del PDF y de
 cada página, el PDF se llama «Título - Autor» y se añaden las **dimensiones medias** de las páginas escaneadas.
 
+El primer escaneo es la **portada** («Escanear portada»): se escanea a **1200 ppp** y se guarda como imagen de
+archivo (master PDF + JPEG XL y PNG de producción, en la Galería, «Libros / Título - Autor», con los datos del
+libro); al PDF del libro va una copia a la resolución de las páginas (como mucho 600 ppp). Se puede desmarcar en
+«Datos del libro». Con un libro en curso cada escaneo se recorta como libro aunque el área sea «Cama completa» o
+«Selección manual».
+
 Tras cada escaneo de un libro se buscan **fotografías, grabados e ilustraciones** en las páginas (modelo de
 maquetación PP-DocLayoutV3 de PaddleOCR, también lee el pie «Fig. 3. …»). Si hay alguna, se ofrece extraerlas:
 se elige la calidad (300–2400 ppp) y se vuelve a escanear **sólo la zona donde están, en una única pasada** para

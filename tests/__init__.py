@@ -39,6 +39,8 @@ def _auto_accept_save_dialog():
     # «Datos del libro» al empezar un libro: «Sin datos» (test_book_info la prueba de verdad)
     from scanstudio.gui import book_dialog
     book_dialog.BookInfoDialog.exec = lambda self: QDialog.Rejected
+    # (y sin la portada aparte a 1200 ppp: test_book_cover la prueba de verdad)
+    book_dialog.BookInfoDialog.cover = lambda self: False
     # «Imágenes encontradas en las páginas»: «Ahora no» (test_figures la prueba de verdad)
     from scanstudio.gui import figures_dialog
     figures_dialog.FiguresDialog.exec = lambda self: QDialog.Rejected

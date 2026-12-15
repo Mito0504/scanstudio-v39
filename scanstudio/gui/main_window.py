@@ -224,6 +224,34 @@ def _orient_book(imgs, g, hint=0, progress=None):
     return res, processing.book_page_order(g.get("axis", "v"), rot)
 
 
+COVER_DPI = 1200  # portada del libro: resolución de archivo
+DOC_MAX_DPI = 600  # páginas del libro (PDF y OCR)
+
+
+def _downscale_crops(imgs, f):
+    """Las imágenes recortadas (y la imagen escaneada de la que salen) reducidas por f: el recorte sigue igual
+    de editable (el recuadro es relativo)."""
+    out = Crops()
+    for im in imgs:
+        h, w = im.shape[:2]
+        out.append(cv2.resize(im, (max(1, round(w * f)), max(1, round(h * f))), interpolation=cv2.INTER_AREA))
+    origins = getattr(imgs, "origins", None)
+    if origins:
+        done = {}
+        out.origins = []
+        for o in origins:
+            o = dict(o)
+            src = o.get("src")
+            if src is not None and hasattr(src, "shape"):
+                if id(src) not in done:
+                    sh, sw = src.shape[:2]
+                    done[id(src)] = cv2.resize(src, (max(1, round(sw * f)), max(1, round(sh * f))),
+                                               interpolation=cv2.INTER_AREA)
+                o["src"] = done[id(src)]
+            out.origins.append(o)
+    return out
+
+
 class Crops(list):
     """Lista de imágenes resultado de un escaneo; .origins[k] = de dónde salió cada una (para poder editar
     después el recorte): {"src": imagen escaneada, "quad": recuadro normalizado en src, "rot": giro 90°}."""
@@ -2654,6 +2682,12 @@ class MainWindow(QMainWindow):
                 return
             mode = "bed"
         dpi = self.dpi_cb.currentData()
+        # la portada del libro: a alta resolución, como imagen de archivo; al PDF va una copia a 400–600 ppp
+        self._cover_ctx = None
+        if self._cover_pending(mode):
+            cover_dpi = int(self.settings.value("libro/portada_ppp", COVER_DPI))
+            self._cover_ctx = {"dpi": max(dpi, cover_dpi), "doc_dpi": min(dpi, DOC_MAX_DPI)}
+            dpi = self._cover_ctx["dpi"]
         if mode in ("auto", "multi", "book") and dpi >= 600 and self._preview_stale():
             # sin vista previa reciente no se sabe dónde están los originales: vista previa rápida (75 ppp)
             # para escanear a alta resolución SÓLO la zona que se va a recortar
@@ -2664,6 +2698,9 @@ class MainWindow(QMainWindow):
         req = ScanRequest(dpi=dpi, color=self.color_cb.currentData(),
                           depth=self.depth_cb.currentData(), area_mm=self._area_mm())
         self._scan_ctx = (req.dpi, req.color, self.adjust.get())
+        if self._cover_ctx:
+            self._status(f"Portada: se escanea a {req.dpi} ppp para el archivo; al libro va una copia a "
+                         f"{self._cover_ctx['doc_dpi']} ppp.")
         passes = self._zone_passes(mode, req)
         mode = self._crop_mode(mode)
         if not self._confirm_big_scan(max(passes, key=lambda r: r.area_mm[2] if r.area_mm else 1e9)):
@@ -2695,6 +2732,12 @@ class MainWindow(QMainWindow):
         self.tasks.run(scan_job, b, req, mode, self.orient_chk.isChecked(), on_done=self._scan_done,
                        on_error=self._error, on_progress=self._progress, hint=self._preview_hint(),
                        quads=self._scan_quads)
+
+    def _cover_pending(self, mode):
+        """¿Este escaneo es la portada? El primero de un libro en serie (si no se desactivó)."""
+        return (self.series is not None and self.series_kind == "book" and not self.series
+                and self._crop_mode(mode) == "book"
+                and self.settings.value("libro/portada_aparte", True, type=bool))
 
     def _crop_mode(self, mode):
         """Con un libro en curso cada escaneo es una página (o dos) del libro: se recorta y se divide
@@ -2899,14 +2942,19 @@ class MainWindow(QMainWindow):
         self.book_info = {}
         if kind == "book":
             from .book_dialog import BookInfoDialog
-            dlg = BookInfoDialog(self, {}, first=True)
-            if dlg.exec() == QDialog.Accepted:
+            dlg = BookInfoDialog(self, {}, first=True,
+                                 cover=self.settings.value("libro/portada_aparte", True, type=bool),
+                                 cover_dpi=int(self.settings.value("libro/portada_ppp", COVER_DPI)))
+            accepted = dlg.exec() == QDialog.Accepted
+            if accepted:
                 self.book_info = dlg.info()
+            self.settings.setValue("libro/portada_aparte", dlg.cover())
         self.series, self.series_kind = [], kind
         self.series_started = None
         self.series_bar.icon.setPixmap(theme.icon("series", self.t["accent"], 20).pixmap(20, 20))
         self._series_update()
-        what = "la primera página doble del libro" if kind == "book" else "la primera página"
+        what = ("la portada del libro (se escanea a alta resolución para el archivo)" if kind == "book"
+                else "la primera página")
         self._status(f"Modo serie: coloque {what} y pulse «Escanear» (F6).")
         return True
 
@@ -2921,7 +2969,8 @@ class MainWindow(QMainWindow):
             self.series_bar.show_message(
                 (f"<b>«{_esc(title)}»</b> · " if title else "<b>Libro en serie</b> · ") + f"<b>{n} pág.</b>"
                 "<br><span style='color:gray'>Se guarda solo; puede continuarlo después.</span>",
-                f"Escanear págs. {n + 1}–{n + 2}", "Terminar libro y crear PDF",
+                ("Escanear portada" if n == 0 and self.settings.value("libro/portada_aparte", True, type=bool)
+                 else f"Escanear págs. {n + 1}–{n + 2}"), "Terminar libro y crear PDF",
                 extras=[("Datos del libro…", self._edit_book_info)])
         else:
             self.series_bar.show_message(
@@ -3302,7 +3351,16 @@ class MainWindow(QMainWindow):
         original = res[2] if len(res) > 2 else None
         dpi, color, adj = self._scan_ctx
         self._set_busy(False, warn or f"Escaneo completado: {len(imgs)} imagen(es).")
+        cover = getattr(self, "_cover_ctx", None)
+        self._cover_ctx = None
+        archive = None
+        if cover and imgs and "INCOMPLETO" not in (warn or "") and cover["doc_dpi"] < dpi:
+            archive = list(imgs)  # (a la resolución de archivo)
+            imgs = _downscale_crops(imgs, cover["doc_dpi"] / dpi)
+            dpi = cover["doc_dpi"]
         pages = self._new_pages(imgs, dpi, color, adj)
+        if archive is not None:
+            self._save_cover_archive(archive, self._scan_ctx[0], color, adj, pages)
         last = getattr(self, "_last_scan", None)
         if last:
             for p in pages:
@@ -3470,7 +3528,41 @@ class MainWindow(QMainWindow):
                           on_done=lambda res, items=items: self._figures_saved(res, items))
         self._status(f"{len(out)} imagen(es) extraída(s); guardando en {folder}…")
 
-    def _figures_saved(self, res, items):
+    def _save_cover_archive(self, imgs, dpi, color, adj, pages):
+        """La portada a resolución de archivo, como una imagen más: master (PDF + JPEG XL) y producción (PNG) en
+        la Galería, «Libros / Título - Autor», con los datos del libro."""
+        from .. import catalog, export
+        from .book_dialog import file_name, safe_name
+        info = dict(getattr(self, "book_info", {}) or {})
+        book = file_name(info) or "Libro sin título"
+        folder = os.path.join(catalog.root(), "Libros", safe_name(book))
+        os.makedirs(folder, exist_ok=True)
+        formats = ["pdf", "jxl" if export.jxl_available() else "tiff"]
+        items = []
+        for k, img in enumerate(imgs):
+            ref = "«" + info["title"] + "»" if info.get("title") else "libro sin título"
+            extra = ", ".join(x for x in (info.get("author"), info.get("publisher"), info.get("date")) if x)
+            what = "Portada" if len(imgs) == 1 else ("Portada" if k == 0 else "Contraportada")
+            meta = {"title": f"{what} de {ref}",
+                    "source": f"{ref}{' — ' + extra if extra else ''}, {what.lower()}",
+                    "keywords": "portada, imagen de libro", "book_page": what.lower()}
+            if info.get("author"):
+                meta["creator"] = info["author"]
+            if info.get("publisher"):
+                meta["publisher"] = info["publisher"]
+            if info.get("date"):
+                meta["date"] = info["date"]
+            meta.update({"book_" + k2: v for k2, v in info.items()})
+            items.append((img, dict(adj), color if color != "bw" else "gray", dpi, None, meta))
+        name = safe_name(f"{book} - portada").replace("{", "(").replace("}", ")")
+        self._bg_save(save_job, items, folder, name, formats, self.quality_sp.value(), False, None,
+                      label="portada (archivo)", production=self._production() or {"max_side": 3840},
+                      on_done=lambda res: self._figures_saved(res, items, "Portada guardada para el archivo "
+                                                                         f"({dpi} ppp: master + producción)."))
+        self._status(f"Portada: copia de archivo a {dpi} ppp guardándose en {folder}; al libro va a "
+                     f"{pages[0].dpi if pages else dpi} ppp.")
+
+    def _figures_saved(self, res, items, done_msg="Imagen extraída y guardada (master + producción)."):
         paths = res.get("paths") if isinstance(res, dict) else res
         try:
             from .. import catalog
@@ -3480,7 +3572,7 @@ class MainWindow(QMainWindow):
             from ..proc import log
             log(f"Catálogo: no se pudieron registrar imágenes extraídas: {e!r}")
         probs = res.get("problems") if isinstance(res, dict) else None
-        self._status("Imagen extraída y guardada (master + producción)." + (" " + "; ".join(probs) if probs else ""))
+        self._status(done_msg + (" " + "; ".join(probs) if probs else ""))
 
     def _save_original(self, img, dpi, color, adj, n):
         """Guarda la página general (sin recortar) en «<carpeta>\\Originales», con los mismos formatos."""

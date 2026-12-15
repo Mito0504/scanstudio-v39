@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout)
 
 FIELDS = [("title", "Título"), ("author", "Autor"), ("publisher", "Editorial / editor"),
           ("date", "Fecha (p. ej. 1951, 1951-07)")]
 
 
 class BookInfoDialog(QDialog):
-    def __init__(self, parent, info=None, first=True):
+    def __init__(self, parent, info=None, first=True, cover=None, cover_dpi=1200):
         super().__init__(parent)
         self.setWindowTitle("Datos del libro")
         lay = QVBoxLayout(self)
@@ -28,6 +28,12 @@ class BookInfoDialog(QDialog):
             form.addRow(label + ":", e)
             self.edits[key] = e
         lay.addLayout(form)
+        self.cover_chk = None
+        if first and cover is not None:
+            self.cover_chk = QCheckBox(f"Empezar por la portada: escanearla a {cover_dpi} ppp y guardarla como "
+                                       "imagen de archivo (al libro va una copia a la resolución de las páginas)")
+            self.cover_chk.setChecked(bool(cover))
+            lay.addWidget(self.cover_chk)
         bb = QDialogButtonBox()
         ok = bb.addButton("Empezar el libro" if first else "Guardar", QDialogButtonBox.AcceptRole)
         bb.addButton("Sin datos" if first else "Cancelar", QDialogButtonBox.RejectRole)
@@ -36,6 +42,9 @@ class BookInfoDialog(QDialog):
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
         self.edits["title"].setFocus()
+
+    def cover(self):
+        return bool(self.cover_chk is not None and self.cover_chk.isChecked())
 
     def info(self):
         return {k: e.text().strip() for k, e in self.edits.items() if e.text().strip()}
