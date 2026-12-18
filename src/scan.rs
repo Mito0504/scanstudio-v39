@@ -107,8 +107,27 @@ impl Request {
     }
     pub fn simulate(self) -> Result<DynamicImage> {
         let (w, h) = self.size()?;
+        self.simulate_zone([0, 0, w, h], w, h)
+    }
+    pub fn simulate_zone(
+        self,
+        [l, t, w, h]: [u32; 4],
+        full_width: u32,
+        full_height: u32,
+    ) -> Result<DynamicImage> {
+        check(w, h)?;
+        ensure!(
+            full_width > 0
+                && full_height > 0
+                && l as u64 + w as u64 <= full_width as u64
+                && t as u64 + h as u64 <= full_height as u64,
+            "Zona inválida"
+        );
         let img = RgbImage::from_fn(w, h, |x, y| {
-            let (u, v) = (x * 1000 / w, y * 1000 / h);
+            let (u, v) = (
+                ((l + x) as u64 * 1000 / full_width as u64) as u32,
+                ((t + y) as u64 * 1000 / full_height as u64) as u32,
+            );
             let mut rgb = if self.area == Area::Libro {
                 if !(30..970).contains(&v) || !(30..970).contains(&u) || u.abs_diff(500) < 9 {
                     [45; 3]

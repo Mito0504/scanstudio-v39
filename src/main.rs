@@ -60,6 +60,46 @@ fn self_test(dir: &std::path::Path) -> Result<()> {
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next();
+    if cmd.as_deref() == Some(std::ffi::OsStr::new("--large-edit")) {
+        let input = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Falta el original"))?;
+        let output = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Falta el destino PNG"))?;
+        let dpi = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Falta la resolución"))?
+            .to_string_lossy()
+            .parse::<u32>()?;
+        ensure!((1..=9600).contains(&dpi), "Resolución no válida");
+        let settings = args
+            .next()
+            .map(|s| serde_json::from_str(&s.to_string_lossy()))
+            .transpose()?
+            .unwrap_or_default();
+        return scanstudio::strips::render(
+            std::path::Path::new(&input),
+            std::path::Path::new(&output),
+            dpi,
+            settings,
+            None,
+        );
+    }
+    if cmd.as_deref() == Some(std::ffi::OsStr::new("--large-test")) {
+        let mut job = scanstudio::capture::Job::new(&Default::default(), true);
+        job.request = scan::Request {
+            dpi: 2400,
+            area: scan::Area::Seleccion,
+            rect: [0., 0., 150., 125.],
+            ..Default::default()
+        };
+        let grid = scanstudio::large::Grid::new(job)?;
+        let dest = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Indique un PNG o TIFF nuevo"))?;
+        return grid.capture(std::path::Path::new(&dest), &Default::default());
+    }
     #[cfg(windows)]
     if cmd.as_deref() == Some(std::ffi::OsStr::new("--epson")) {
         return scanstudio::epson::worker(

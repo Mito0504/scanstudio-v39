@@ -52,6 +52,7 @@ pub fn run() -> Result<()> {
                 lib: library,
                 index: 0,
                 job: None,
+                progress: None,
                 texture: None,
                 live: None,
                 base: None,
@@ -89,6 +90,7 @@ struct App {
     lib: Library,
     index: usize,
     job: Option<JoinHandle<Report>>,
+    progress: Option<std::sync::Arc<scanstudio::large::Progress>>,
     texture: Option<TextureHandle>,
     base: Option<DynamicImage>,
     live: Option<(Adjust, Option<process::Bounds>, TextureHandle)>,
@@ -218,6 +220,7 @@ impl App {
                 }
                 Err(_) => Err(anyhow::anyhow!("Error interno en el proceso")),
             };
+            self.progress = None;
             self.error = result.is_err();
             self.status = match result {
                 Ok(()) => "Listo".into(),
@@ -248,6 +251,16 @@ impl App {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
+                    if matches!(files::ext(&path).as_str(), "png" | "tif" | "tiff")
+                        && let Ok((w, h)) = image::image_dimensions(&path)
+                        && u64::from(w) * u64::from(h) > MAX_PIXELS
+                    {
+                        let preview = scanstudio::strips::preview(&path)?;
+                        lib.add(root, &preview, format!("Vista · {name}"), dpi)?;
+                        lib.pages.last_mut().unwrap().original = Some(path);
+                        lib.save(root)?;
+                        continue;
+                    }
                     let add =
                         |im: DynamicImage, n: u32| lib.add(root, &im, format!("{name} · {n}"), dpi);
                     match files::ext(&path).as_str() {
@@ -287,7 +300,63 @@ impl App {
             self.import(vec![dir])
         }
     }
+    fn scan_large(&mut self, grid: scanstudio::large::Grid) {
+        let Some(mut path) = FileDialog::new()
+            .add_filter("PNG o TIFF", &["png", "tif", "tiff"])
+            .set_file_name("ScanStudio-grande.png")
+            .save_file()
+        else {
+            return;
+        };
+        if !matches!(files::ext(&path).as_str(), "png" | "tiff" | "tif") {
+            path.set_extension("png");
+        }
+        if path.exists() || path.starts_with(&self.root) {
+            self.error = true;
+            self.status = "Elija un archivo nuevo fuera de la biblioteca".into();
+            return;
+        }
+        let mut suffix = path.as_os_str().to_owned();
+        suffix.push(".scanstudio");
+        if Path::new(&suffix).exists()
+            && !confirm(
+                "¿Continuar con las zonas ya guardadas? El original debe estar en la misma posición.",
+            )
+        {
+            return;
+        }
+        if !grid.job.sim
+            && !confirm(&format!(
+                "Se realizarán hasta {} pasadas. Se guardará el cristal o la selección sin separar fotos ni páginas. No mueva el original. ¿Continuar?",
+                grid.cols * grid.rows * if grid.job.fast { 2 } else { 1 }
+            ))
+        {
+            return;
+        }
+        let progress = std::sync::Arc::new(scanstudio::large::Progress::default());
+        self.progress = Some(progress.clone());
+        self.task("Guardando por zonas", move |lib, root, i| {
+            grid.capture(&path, &progress)?;
+            let preview = scanstudio::strips::preview(&path)?;
+            *i = lib.pages.len();
+            lib.add(
+                root,
+                &preview,
+                format!("Vista · {}", path.file_name().unwrap().to_string_lossy()),
+                grid.job.request.dpi,
+            )?;
+            lib.pages[*i].original = Some(path);
+            Ok(())
+        })
+    }
     fn scan(&mut self) {
+        let request = scanstudio::capture::Job::new(&self.lib, self.sim);
+        if request.estimate().is_err()
+            && let Ok(grid) = scanstudio::large::Grid::new(request)
+        {
+            self.scan_large(grid);
+            return;
+        }
         let sim = self.sim;
         self.task(
             if sim {
@@ -302,7 +371,10 @@ impl App {
                 *i = lib.pages.len();
                 if partial{
                     lib.add(root,&im,format!("INCOMPLETO · {} filas",im.height()),r.dpi)?;
-                    if !job.fast{lib.pages[*i].pending=Some(job);}
+                    if job.fast {
+                        anyhow::bail!("Color rápido interrumpido. Se conservó el detalle disponible en gris. Repita la toma para obtener el color.");
+                    }
+                    lib.pages[*i].pending=Some(job);
                     anyhow::bail!("La transferencia se interrumpió. Se conservaron las filas completas. Revise el escáner antes de volver a capturar.");
                 }
                 let name = if sim { "Simulación" } else { "Escaneo" };
@@ -522,27 +594,44 @@ impl App {
             ui.checkbox(&mut self.lib.deep, "16 bits por canal (RGB de 48 bits)");
         }
         ui.checkbox(&mut self.sim, "Usar simulador");
-        let estimate = scanstudio::capture::Job::new(&self.lib, self.sim).estimate();
-        match estimate {
-            Ok((bytes, t)) => {
-                ui.small(format!(
-                    "≈ {:.1} MB sin comprimir  ·  {:.0} s",
-                    bytes as f64 / 1e6,
-                    t
-                ));
-                if button(
-                    ui,
-                    if self.sim {
-                        "Simular captura"
-                    } else {
-                        "Escanear"
-                    },
-                ) {
-                    self.scan()
+        let job = scanstudio::capture::Job::new(&self.lib, self.sim);
+        let estimate = job.estimate();
+        if let Ok((bytes, t)) = &estimate {
+            ui.small(format!(
+                "≈ {:.1} MB sin comprimir · {:.0} s",
+                *bytes as f64 / 1e6,
+                t
+            ));
+            if button(
+                ui,
+                if self.sim {
+                    "Simular captura"
+                } else {
+                    "Escanear"
+                },
+            ) {
+                self.scan()
+            }
+        }
+        match scanstudio::large::Grid::new(job) {
+            Ok(grid) => {
+                if estimate.is_err() || grid.cols * grid.rows > 1 {
+                    let bytes =
+                        grid.width as f64 * grid.height as f64 * if job.deep { 6. } else { 3. };
+                    ui.small(format!(
+                        "{} × {} px · {} zonas. Reserve {:.1} GB. Salida directa sin separación.",
+                        grid.width,
+                        grid.height,
+                        grid.cols * grid.rows,
+                        bytes * 2.2 / 1e9
+                    ));
+                    if button(ui, "Guardar o continuar por zonas…") {
+                        self.scan_large(grid);
+                    }
                 }
             }
-            Err(err) => {
-                ui.colored_label(Color32::DARK_RED, err.to_string());
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e.to_string());
             }
         }
         ui.separator();
@@ -613,6 +702,20 @@ impl App {
                 lib.adjustment.balance = true;
                 Ok(())
             })
+        }
+        if let Some(original) = self.lib.pages[self.index].original.clone() {
+            ui.separator();
+            ui.small("Los cambios en la vista no modifican el original. Use los ajustes actuales sobre el original para guardar a tamaño completo.");
+            if button(ui, "Procesar original a PNG…")
+                && let Some(mut path) = FileDialog::new().set_file_name("Completa.png").save_file()
+            {
+                path.set_extension("png");
+                let dpi = self.lib.pages[self.index].dpi;
+                self.task("Procesando por franjas", move |_, root, _| {
+                    ensure!(!path.starts_with(root), "Elija otra carpeta de destino");
+                    scanstudio::strips::render(&original, &path, dpi, adj, reference)
+                });
+            }
         }
         if button(ui, "Aplicar a la página") && adj != Adjust::default() {
             self.show_live = false;
@@ -854,6 +957,11 @@ impl App {
         }
         ui.separator();
         ui.heading("Exportar");
+        if self.lib.pages[self.index].original.is_some() {
+            ui.label(
+                "Aquí se exporta la vista reducida. En Editar puede procesar el archivo completo.",
+            );
+        }
         ui.small("Compresión G4 automática para TIFF y PDF en blanco y negro puro.");
         select(
             ui,
@@ -1033,6 +1141,15 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 if busy {
                     ui.spinner();
+                    if let Some(p) = &self.progress {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let n = p.count.load(Relaxed);
+                        let total = p.total.load(Relaxed);
+                        ui.label(format!("{n}/{total} zonas"));
+                        if n < total && ui.button("Pausar tras esta zona").clicked() {
+                            p.pause.store(true, Relaxed);
+                        }
+                    }
                 }
                 if self.error {
                     ui.colored_label(ui.visuals().error_fg_color, &self.status);

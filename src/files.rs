@@ -32,6 +32,8 @@ pub struct Page {
     pub versions: Vec<String>,
     #[serde(default)]
     pub pending: Option<crate::capture::Job>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<PathBuf>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -193,9 +195,16 @@ pub fn folder(path: &Path) -> Result<Vec<PathBuf>> {
 fn deep(im: &Img) -> bool {
     im.color().bits_per_pixel() > im.color().channel_count() as u16 * 8
 }
+pub const SRGB: &[u8] = include_bytes!("../assets/sRGB.icc");
+pub fn png_rgb<W: Write>(out: W, w: u32, h: u32) -> Result<png::Encoder<'static, W>> {
+    let mut info = png::Info::with_size(w, h);
+    info.color_type = png::ColorType::Rgb;
+    info.icc_profile = Some(std::borrow::Cow::Borrowed(SRGB));
+    Ok(png::Encoder::with_info(out, info)?)
+}
 fn write_png(file: &mut File, im: &Img, p: &Page) -> Result<()> {
     let mut buf = BufWriter::new(file);
-    let mut enc = png::Encoder::new(&mut buf, im.width(), im.height());
+    let mut enc = png_rgb(&mut buf, im.width(), im.height())?;
     let ppm = (p.dpi as f32 / 0.0254).round() as u32;
     enc.set_pixel_dims(Some(png::PixelDimensions {
         xppu: ppm,
@@ -243,6 +252,8 @@ fn write_png(file: &mut File, im: &Img, p: &Page) -> Result<()> {
 }
 fn jpeg(out: impl Write, im: &Img, dpi: u32, quality: u8) -> Result<()> {
     let mut enc = JpegEncoder::new_with_quality(out, quality);
+    use image::ImageEncoder;
+    enc.set_icc_profile(SRGB.to_vec())?;
     enc.set_pixel_density(PixelDensity::dpi(dpi.min(65535) as u16));
     enc.encode_image(&im.to_rgb8())?;
     Ok(())
@@ -310,6 +321,7 @@ pub fn export(path: &Path, im: &Img, p: &Page, quality: u8, replace: bool) -> Re
                             .write_tag(Tag::ImageDescription, desc.as_str())?;
                         page.encoder()
                             .write_tag(Tag::Unknown(700), p.xmp().as_bytes())?;
+                        page.encoder().write_tag(Tag::Unknown(34675), SRGB)?;
                         page.write_data(&$data)?;
                     }};
                 }
@@ -333,6 +345,10 @@ pub fn pdf(root: &Path, pages: &[Page], path: &Path, quality: u8, replace: bool)
     let mut doc = Document::with_version("1.5");
     let parent = doc.new_object_id();
     let mut kids = Vec::<Object>::new();
+    let profile = doc.add_object(Stream::new(
+        dictionary! {"N"=>3,"Alternate"=>"DeviceRGB"},
+        SRGB.to_vec(),
+    ));
     let font=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"});
     for p in pages {
         let im = p.read(root)?;
@@ -347,7 +363,10 @@ pub fn pdf(root: &Path, pages: &[Page], path: &Path, quality: u8, replace: bool)
             );
             data
         } else {
-            attrs.set("ColorSpace", "DeviceRGB");
+            attrs.set(
+                "ColorSpace",
+                vec![Object::Name(b"ICCBased".to_vec()), profile.into()],
+            );
             attrs.set("BitsPerComponent", 8);
             attrs.set("Filter", "DCTDecode");
             let mut data = Vec::new();

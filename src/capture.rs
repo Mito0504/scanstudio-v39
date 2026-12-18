@@ -133,7 +133,7 @@ impl Job {
             request: self.chroma(),
             ..self
         };
-        let (rgb, false) = color.single()? else {
+        let Ok((rgb, false)) = color.single() else {
             return Ok((detail, true));
         };
         Ok((fuse(detail, rgb), false))

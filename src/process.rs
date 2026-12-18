@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Adjust {
     pub dust: bool,
+    pub dewarp: bool,
     pub adaptive: bool,
     pub brightness: i32,
     pub contrast: f32,
@@ -30,6 +31,7 @@ impl Default for Adjust {
         Self {
             brightness: 0,
             dust: false,
+            dewarp: false,
             adaptive: false,
             contrast: 0.,
             gamma: 1.,
