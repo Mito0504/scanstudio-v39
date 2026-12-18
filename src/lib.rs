@@ -1,4 +1,5 @@
 pub mod files;
+pub mod mosaic;
 #[cfg(windows)]
 pub mod platform;
 pub mod process;

@@ -318,6 +318,65 @@ pub fn crop(im: &Img, [x, y, w, h]: [u32; 4]) -> Result<Img> {
     );
     Ok(im.crop_imm(x, y, w, h))
 }
+// Estimar el rectángulo de menor área sobre los extremos de cada fila.
+// Si no hay una mejora clara se conservan los píxeles sin interpolar.
+fn orient(im: Img, background: Rgb<u8>) -> Result<Img> {
+    let small = im.thumbnail(600, 600).into_rgb8();
+    let (w, h) = small.dimensions();
+    if w.min(h) < 20 {
+        return Ok(im);
+    }
+    let mut points = vec![];
+    for (y, row) in small.rows().enumerate() {
+        let mut fg = row
+            .enumerate()
+            .filter(|(_, p)| (0..3).any(|c| p[c].abs_diff(background[c]) > 28))
+            .map(|(x, _)| x);
+        if let Some(l) = fg.next() {
+            points.push((l as f32, y as f32));
+            points.push((fg.next_back().unwrap_or(l) as f32, y as f32));
+        }
+    }
+    if points.len() < 24 {
+        return Ok(im);
+    }
+    let original = (w * h) as f32;
+    let mut best = (original, 0., 0., 0., 0., 0.);
+    for i in -100..=100 {
+        let angle = (i as f32 * 0.25).to_radians();
+        let (s, c) = angle.sin_cos();
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &(x, y) in &points {
+            let (u, v) = (x * c + y * s, y * c - x * s);
+            x0 = x0.min(u);
+            y0 = y0.min(v);
+            x1 = x1.max(u);
+            y1 = y1.max(v);
+        }
+        let area = (x1 - x0 + 1.) * (y1 - y0 + 1.);
+        if area < best.0 {
+            best = (area, angle, x0, y0, x1, y1);
+        }
+    }
+    let (area, angle, x0, y0, x1, y1) = best;
+    if area > 0.96 * original || angle.abs() < 0.01 {
+        return Ok(im);
+    }
+    let (s, c) = angle.sin_cos();
+    let scale = im.width() as f32 / w as f32;
+    let ow = ((x1 - x0 + 1.) * scale).round() as u32;
+    let oh = ((y1 - y0 + 1.) * scale).round() as u32;
+    check(ow, oh)?;
+    let deep = im.color().bits_per_pixel() > im.color().channel_count() as u16 * 8;
+    let src = im.into_rgb16();
+    let out = Img::ImageRgb16(image::ImageBuffer::from_fn(ow, oh, |x, y| {
+        let (u, v) = (x as f32 + x0 * scale, y as f32 + y0 * scale);
+        image::imageops::interpolate_bilinear(&src, u * c - v * s, u * s + v * c)
+            .unwrap_or(Rgb(background.0.map(|n| n as u16 * 257)))
+    }));
+    Ok(if deep { out } else { out.into_rgb8().into() })
+}
+
 // Componentes conexos sobre una copia pequeña; recortar siempre el original.
 pub fn split(im: &Img, area: Area) -> Result<Vec<Img>> {
     let (w, h) = im.dimensions();
@@ -344,7 +403,12 @@ pub fn split(im: &Img, area: Area) -> Result<Vec<Img>> {
     }
     let mask = im.thumbnail(900, 900).into_rgb8();
     let (mw, mh) = mask.dimensions();
-    let bg = mask.get_pixel(0, 0);
+    let corners = [(0, 0), (mw - 1, 0), (0, mh - 1), (mw - 1, mh - 1)];
+    let bg = Rgb(std::array::from_fn(|i| {
+        let mut values = corners.map(|xy| mask[xy][i]);
+        values.sort_unstable();
+        values[1]
+    }));
     let mut active: Vec<_> = mask
         .pixels()
         .map(|p| (0..3).any(|i| p[i].abs_diff(bg[i]) > 28))
@@ -396,7 +460,12 @@ pub fn split(im: &Img, area: Area) -> Result<Vec<Img>> {
             let scale = |x: u32, n: u32, m: u32| (x as u64 * n as u64 / m as u64) as u32;
             let x = scale(l, w, mw);
             let y = scale(t, h, mh);
-            crop(im, [x, y, scale(r, w, mw) - x, scale(b, h, mh) - y])
+            let piece = crop(im, [x, y, scale(r, w, mw) - x, scale(b, h, mh) - y])?;
+            if area == Area::Varias {
+                orient(piece, bg)
+            } else {
+                Ok(piece)
+            }
         })
         .collect()
 }
@@ -528,4 +597,21 @@ fn restoration() {
     adaptive(&mut image);
     assert_eq!(image[(7, 25)][0], 0);
     assert_eq!(image[(20, 25)][0], 65535);
+}
+
+#[test]
+fn tilted_photo() -> Result<()> {
+    let im = Img::ImageRgb8(image::RgbImage::from_fn(350, 300, |x, y| {
+        let (x, y) = (x as f32 - 170., y as f32 - 150.);
+        let (s, c) = 14f32.to_radians().sin_cos();
+        if (x * c + y * s).abs() < 100. && (y * c - x * s).abs() < 50. {
+            Rgb([32, 40, 60])
+        } else {
+            Rgb([255; 3])
+        }
+    }));
+    let photos = split(&im, Area::Varias)?;
+    assert_eq!(photos.len(), 1);
+    assert!(photos[0].width().abs_diff(200) < 3 && photos[0].height().abs_diff(100) < 3);
+    Ok(())
 }

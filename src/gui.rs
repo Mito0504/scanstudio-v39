@@ -66,6 +66,7 @@ pub fn run() -> Result<()> {
                 engine: 0,
                 vertical: false,
                 overlap: 0,
+                align: false,
                 zoom: 1.,
                 format: 0,
                 status: "Listo".into(),
@@ -102,6 +103,7 @@ struct App {
     engine: usize,
     vertical: bool,
     overlap: u32,
+    align: bool,
     zoom: f32,
     format: usize,
     status: String,
@@ -603,14 +605,24 @@ impl App {
         ui.label("Foto grande por partes");
         ui.small("Ordene las tomas de izquierda a derecha o de arriba abajo. Use 0 para detectar el solapamiento.");
         ui.checkbox(&mut self.vertical, "Unión vertical");
-        ui.add(Slider::new(&mut self.overlap, 0..=80).suffix(" %"));
+        ui.checkbox(&mut self.align, "Corregir giro y exposición");
+        if !self.align {
+            ui.add(Slider::new(&mut self.overlap, 0..=80).suffix(" %"));
+        } else {
+            ui.small("Deje 30 % de solapamiento. Use la misma resolución y giros pequeños.");
+        }
         if button(ui, "Unir con la siguiente") {
             let (v, o) = (self.vertical, self.overlap);
+            let align = self.align;
             self.task("Uniendo tomas", move |lib, root, i| {
                 let a = &lib.pages[*i];
                 let b = lib.pages.get(*i + 1).context("Falta la siguiente toma")?;
                 ensure!(a.dpi == b.dpi, "Las resoluciones deben coincidir");
-                let im = process::join(&a.read(root)?, &b.read(root)?, v, o)?;
+                let im = if align {
+                    scanstudio::mosaic::join(&a.read(root)?, &b.read(root)?, v)?
+                } else {
+                    process::join(&a.read(root)?, &b.read(root)?, v, o)?
+                };
                 let dpi = a.dpi;
                 *i = lib.pages.len();
                 lib.add(root, &im, "Panorámica".into(), dpi)
