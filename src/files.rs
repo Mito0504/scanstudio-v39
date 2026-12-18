@@ -19,6 +19,10 @@ pub struct Page {
     pub notes: String,
     pub dpi: u32,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<crate::ocr::Word>,
+    #[serde(default)]
+    pub engines: String,
     pub versions: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -108,6 +112,8 @@ impl Page {
         self.versions
             .push(path.file_name().unwrap().to_string_lossy().into_owned());
         self.text.clear();
+        self.words.clear();
+        self.engines.clear();
         Ok(())
     }
     pub fn read(&self, root: &Path) -> Result<Img> {
@@ -117,6 +123,8 @@ impl Page {
         if self.versions.len() > 1 {
             self.versions.pop();
             self.text.clear();
+            self.words.clear();
+            self.engines.clear();
         }
     }
     pub fn description(&self) -> String {
@@ -233,22 +241,33 @@ pub fn export(path: &Path, im: &Img, p: &Page, quality: u8, replace: bool) -> Re
                 file.write_all(&data[2..])?;
             }
             "tiff" | "tif" => {
+                let desc = p
+                    .description()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii() && c != '\0' {
+                            c.to_string()
+                        } else {
+                            c.escape_unicode().to_string()
+                        }
+                    })
+                    .collect::<String>();
+                if let Some(data) = crate::bilevel::encode(im) {
+                    return crate::bilevel::tiff(
+                        file,
+                        &data,
+                        im.width(),
+                        im.height(),
+                        p.dpi,
+                        &desc,
+                    );
+                }
                 let mut tiff = TiffEncoder::new(file)?.with_compression(Compression::Lzw);
                 let (w, h) = im.dimensions();
                 macro_rules! write_tiff {
                     ($kind:ty,$data:expr) => {{
                         let mut page = tiff.new_image::<$kind>(w, h)?;
                         page.resolution(ResolutionUnit::Inch, Rational { n: p.dpi, d: 1 });
-                        let desc = serde_json::to_string(&p.description())?
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii() {
-                                    c.to_string()
-                                } else {
-                                    c.escape_unicode().to_string()
-                                }
-                            })
-                            .collect::<String>();
                         page.encoder()
                             .write_tag(Tag::ImageDescription, desc.as_str())?;
                         page.write_data(&$data)?;
@@ -277,21 +296,35 @@ pub fn pdf(root: &Path, pages: &[Page], path: &Path, quality: u8, replace: bool)
     let font=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"});
     for p in pages {
         let im = p.read(root)?;
-        let mut data = Vec::new();
-        jpeg(&mut data, &im, p.dpi, quality)?;
-        let image=doc.add_object(Stream::new(dictionary!{"Type"=>"XObject","Subtype"=>"Image","Width"=>im.width(),"Height"=>im.height(),"ColorSpace"=>"DeviceRGB","BitsPerComponent"=>8,"Filter"=>"DCTDecode"},data));
+        let mut attrs = dictionary! {"Type"=>"XObject","Subtype"=>"Image","Width"=>im.width(),"Height"=>im.height()};
+        let data = if let Some(data) = crate::bilevel::encode(&im) {
+            attrs.set("ColorSpace", "DeviceGray");
+            attrs.set("BitsPerComponent", 1);
+            attrs.set("Filter", "CCITTFaxDecode");
+            attrs.set(
+                "DecodeParms",
+                dictionary! {"K"=>-1,"Columns"=>im.width(),"Rows"=>im.height(),"BlackIs1"=>false},
+            );
+            data
+        } else {
+            attrs.set("ColorSpace", "DeviceRGB");
+            attrs.set("BitsPerComponent", 8);
+            attrs.set("Filter", "DCTDecode");
+            let mut data = Vec::new();
+            jpeg(&mut data, &im, p.dpi, quality)?;
+            data
+        };
+        let image = doc.add_object(Stream::new(attrs, data));
         let scale = 72. / p.dpi as f32;
         let (w, h) = (scale * im.width() as f32, scale * im.height() as f32);
         let mut content = format!("q {w:.4} 0 0 {h:.4} 0 0 cm /Im Do Q\n");
-        if !p.text.is_empty() {
+        if !p.words.is_empty() && p.text == crate::ocr::text(&p.words) {
+            content += &crate::ocr::layer(&p.words, w, h);
+        } else if !p.text.is_empty() {
             let step = h / (p.text.lines().count() + 1) as f32;
             content += &format!("BT /F {:.3} Tf 3 Tr 0 {h:.3} Td\n", step.min(10.));
             for line in p.text.lines() {
-                let bytes = line
-                    .chars()
-                    .map(|c| u8::try_from(c).unwrap_or(b'?'))
-                    .collect::<Vec<_>>();
-                let hex = bytes.iter().map(|v| format!("{v:02X}")).collect::<String>();
+                let hex = crate::ocr::hex(line);
                 content += &format!("0 -{step:.4} Td <{hex}> Tj\n");
             }
             content += "ET\n";

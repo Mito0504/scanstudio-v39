@@ -63,7 +63,7 @@ pub fn run() -> Result<()> {
                 sim: false,
                 search: String::new(),
                 lang: 0,
-                engine: 0,
+                engine: 3,
                 vertical: false,
                 overlap: 0,
                 align: false,
@@ -653,6 +653,7 @@ impl App {
                 (0, "Windows".into()),
                 (1, "Tesseract".into()),
                 (2, "Tesseract + inglés".into()),
+                (3, "Combinado".into()),
             ],
         );
         ui.horizontal(|ui| {
@@ -660,27 +661,19 @@ impl App {
                 if ui.button(label).clicked() {
                     let (lang, engine) = (LANGS[self.lang], self.engine);
                     self.task("Reconociendo texto", move |lib, root, i| {
-                        let _apt = if engine == 0 {
-                            Some(platform::Apartment::new()?)
-                        } else {
-                            None
-                        };
                         for (n, p) in lib.pages.iter_mut().enumerate() {
                             if all || n == *i {
-                                let im = p.read(root)?;
-                                p.text = if engine == 0 {
-                                    ensure!(
-                                        !lang.1.is_empty(),
-                                        "Use Tesseract para español antiguo"
-                                    );
-                                    platform::ocr(&im, lang.1)?
-                                } else {
-                                    let mut code = lang.2.to_owned();
-                                    if engine == 2 && code != "eng" {
-                                        code += "+eng"
-                                    }
-                                    platform::tesseract(&im, &code, p.dpi)?
-                                };
+                                let (words, names) = platform::recognize(
+                                    &p.read(root)?,
+                                    engine,
+                                    lang.1,
+                                    lang.2,
+                                    p.dpi,
+                                )
+                                .with_context(|| format!("Página {}", n + 1))?;
+                                p.text = scanstudio::ocr::text(&words);
+                                p.words = words;
+                                p.engines = names;
                             }
                         }
                         Ok(())
@@ -688,13 +681,24 @@ impl App {
                 }
             }
         });
-        ui.add(
-            TextEdit::multiline(&mut self.lib.pages[self.index].text)
-                .desired_rows(4)
-                .hint_text("Texto OCR editable"),
-        );
+        let page = &mut self.lib.pages[self.index];
+        if !page.engines.is_empty() {
+            ui.small(format!("Lecturas: {}", page.engines));
+        }
+        if ui
+            .add(
+                TextEdit::multiline(&mut page.text)
+                    .desired_rows(4)
+                    .hint_text("Texto OCR editable"),
+            )
+            .changed()
+        {
+            page.words.clear();
+            page.engines.clear();
+        }
         ui.separator();
         ui.heading("Exportar");
+        ui.small("Compresión G4 automática para TIFF y PDF en blanco y negro puro.");
         select(
             ui,
             "format",

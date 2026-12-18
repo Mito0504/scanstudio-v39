@@ -2335,6 +2335,7 @@ version = "2.0.0-alpha.2"
 dependencies = [
  "anyhow",
  "eframe",
+ "encoding_rs",
  "fax",
  "image",
  "lopdf",

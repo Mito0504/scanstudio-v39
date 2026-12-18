@@ -177,7 +177,8 @@ pub fn import_pdf(
     Ok(())
 }
 
-pub fn ocr(im: &DynamicImage, lang: &str) -> Result<String> {
+use crate::ocr::Word;
+pub fn ocr(im: &DynamicImage, lang: &str) -> Result<Vec<Word>> {
     let language = Language::CreateLanguage(&HSTRING::from(lang))?;
     ensure!(
         OcrEngine::IsLanguageSupported(&language)?,
@@ -199,15 +200,25 @@ pub fn ocr(im: &DynamicImage, lang: &str) -> Result<String> {
         g.height() as i32,
     )?;
     let lines = engine.RecognizeAsync(&bitmap)?.get()?.Lines()?;
-    let mut text = String::new();
+    let mut result = vec![];
+    let (w, h) = (g.width() as f32, g.height() as f32);
     for i in 0..lines.Size()? {
-        text += &lines.GetAt(i)?.Text()?.to_string();
-        text.push('\n');
+        let words = lines.GetAt(i)?.Words()?;
+        for j in 0..words.Size()? {
+            let word = words.GetAt(j)?;
+            let r = word.BoundingRect()?;
+            result.push(Word {
+                value: word.Text()?.to_string(),
+                rect: [r.X / w, r.Y / h, r.Width / w, r.Height / h],
+                line: i,
+                confidence: 75.,
+            });
+        }
     }
-    Ok(text)
+    Ok(result)
 }
 
-pub fn tesseract(im: &DynamicImage, lang: &str, dpi: u32) -> Result<String> {
+pub fn tesseract(im: &DynamicImage, lang: &str, dpi: u32) -> Result<Vec<Word>> {
     use std::{os::windows::process::CommandExt, process::Command};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("ocr.png");
@@ -220,7 +231,7 @@ pub fn tesseract(im: &DynamicImage, lang: &str, dpi: u32) -> Result<String> {
     })
     .creation_flags(0x08000000)
     .arg(&path)
-    .args(["stdout", "--dpi", &dpi.to_string(), "-l", lang])
+    .args(["stdout", "--dpi", &dpi.to_string(), "-l", lang, "tsv"])
     .output()
     .context("Instale Tesseract OCR y el idioma seleccionado.")?;
     ensure!(
@@ -228,5 +239,53 @@ pub fn tesseract(im: &DynamicImage, lang: &str, dpi: u32) -> Result<String> {
         "Tesseract: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Ok(String::from_utf8(out.stdout)?)
+    crate::ocr::parse_tsv(&String::from_utf8(out.stdout)?, im.width(), im.height())
+}
+
+pub fn recognize(
+    im: &DynamicImage,
+    engine: usize,
+    windows: &str,
+    language: &str,
+    dpi: u32,
+) -> Result<(Vec<Word>, String)> {
+    let mut results = vec![];
+    let mut names = vec![];
+    let mut errors = vec![];
+    let mut collect = |name: String, reading: Result<Vec<Word>>| match reading {
+        Ok(words) if !words.is_empty() => {
+            names.push(name);
+            results.push(words);
+        }
+        Ok(_) => errors.push(format!("{name} sin texto")),
+        Err(err) => errors.push(format!("{name}: {err}")),
+    };
+    if engine == 1 || engine == 3 {
+        collect(
+            format!("Tesseract {language}"),
+            tesseract(im, language, dpi),
+        );
+    }
+    if engine == 2 || engine == 3 {
+        let code = if language == "eng" {
+            "eng".to_string()
+        } else {
+            format!("{language}+eng")
+        };
+        if engine == 2 || language != "eng" {
+            collect(format!("Tesseract {code}"), tesseract(im, &code, dpi));
+        }
+    }
+    if engine == 0 || engine == 3 {
+        if windows.is_empty() {
+            ensure!(engine != 0, "Use Tesseract para español antiguo");
+        } else {
+            collect(
+                "Windows".into(),
+                Apartment::new().and_then(|_apt| ocr(im, windows)),
+            );
+        }
+    }
+    ensure!(!results.is_empty(), "{}", errors.join(" · "));
+    Ok((crate::ocr::combine(results)?, names.join(" + ")))
 }

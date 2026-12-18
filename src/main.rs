@@ -24,9 +24,36 @@ fn self_test(dir: &std::path::Path) -> Result<()> {
     files::pdf(dir, &lib.pages, &dir.join("prueba.pdf"), 92, false)?;
     let pdf = lopdf::Document::load(dir.join("prueba.pdf"))?;
     ensure!(pdf.get_pages().len() == 2, "PDF incorrecto");
+    // Verificar con un patrón de un bit no alineado a bytes y una capa de texto.
+    let bw = image::DynamicImage::ImageLuma8(image::GrayImage::from_fn(601, 300, |x, y| {
+        image::Luma([if (x / 50 + y / 50) % 2 == 0 { 0 } else { 255 }])
+    }));
+    let mut page = files::Page {
+        title: "Álbum de prueba".into(),
+        dpi: 150,
+        ..Default::default()
+    };
+    page.edit(dir, &bw)?;
+    page.words = scanstudio::ocr::parse_tsv(
+        "level\tpage_num\t...\n5\t1\t1\t1\t1\t1\t10\t20\t100\t25\t95\tÁlbum",
+        601,
+        300,
+    )?;
+    page.text = scanstudio::ocr::text(&page.words);
+    files::export(&dir.join("bn.tiff"), &bw, &page, 95, false)?;
+    ensure!(
+        files::read(&dir.join("bn.tiff"))?.to_luma8() == bw.to_luma8(),
+        "TIFF G4 distinto al original"
+    );
+    files::pdf(dir, &[page], &dir.join("bn.pdf"), 95, false)?;
+    let doc = lopdf::Document::load(dir.join("bn.pdf"))?;
+    ensure!(
+        doc.extract_text(&[1])?.contains("Álbum"),
+        "Texto PDF incorrecto"
+    );
     std::fs::write(
         dir.join("OK.txt"),
-        "ScanStudio 2 · 2 fotos, JPEG, TIFF y PDF",
+        "ScanStudio 2 · 2 fotos, JPEG, TIFF, PDF, G4 y texto",
     )?;
     Ok(())
 }
