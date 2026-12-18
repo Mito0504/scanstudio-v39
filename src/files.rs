@@ -29,6 +29,8 @@ pub struct Library {
     pub adjustment: Adjust,
     pub reference: Option<Bounds>,
     pub dark: bool,
+    pub twain: bool,
+    pub deep: bool,
 }
 pub fn atomic(
     path: &Path,

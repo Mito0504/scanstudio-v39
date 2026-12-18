@@ -1,6 +1,6 @@
 [package]
 name="scanstudio"
-version="2.0.0-alpha.1"
+version="2.0.0-alpha.2"
 edition="2024"
 rust-version="1.91"
 
@@ -13,9 +13,11 @@ serde_json="1"
 lopdf={version="0.38",default-features=false}
 tiff="0.10"
 png="0.18"
+fax="0.2.7"
 [target.'cfg(windows)'.dependencies]
 eframe={version="0.32",default-features=false,features=["glow","default_fonts"]}
 rfd="0.15"
+windows-sys={version="0.61",features=["Win32_Foundation","Win32_System_LibraryLoader","Win32_System_Memory","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi"]}
 windows={version="0.58",features=["Devices_Scanners","Devices_Enumeration","Foundation_Collections","Storage_Streams","Storage_Search","Data_Pdf","Graphics_Imaging","Media_Ocr","Globalization","Win32_System_WinRT"]}
 
 [profile.release]

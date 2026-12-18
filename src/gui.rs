@@ -291,13 +291,20 @@ impl App {
             },
             move |lib, root, i| {
                 let r = lib.request;
-                let im = if sim {
-                    r.simulate()?
-                } else {
-                    let _apt = platform::Apartment::new()?;
-                    platform::capture(r)?
+                let (im,partial)=if sim {
+                    let im=r.simulate()?;
+                    (if lib.twain&&lib.deep&&r.mode!=Mode::Binario{DynamicImage::ImageRgb16(im.into_rgb16())}else{im},false)
+                } else if lib.twain {
+                    scanstudio::twain::capture(r,lib.deep)?
+                }else{
+                    let _apt=platform::Apartment::new()?;
+                    (platform::capture(r)?,false)
                 };
                 *i = lib.pages.len();
+                if partial{
+                    lib.add(root,&im,format!("INCOMPLETO · {} filas",im.height()),r.dpi)?;
+                    anyhow::bail!("La transferencia se interrumpió. Se conservaron las filas completas. Revise el escáner antes de volver a capturar.");
+                }
                 let name = if sim { "Simulación" } else { "Escaneo" };
                 let mut add = |img: &DynamicImage| {
                     lib.add(
@@ -392,6 +399,10 @@ impl App {
     fn capture_panel(&mut self, ui: &mut Ui) {
         ui.heading("Captura");
         ui.label("Epson Perfection V39 II");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.lib.twain, false, "Windows WIA");
+            ui.selectable_value(&mut self.lib.twain, true, "TWAIN x64");
+        });
         ComboBox::from_id_salt("profile")
             .width(ui.available_width())
             .selected_text("Cargar perfil…")
@@ -405,6 +416,10 @@ impl App {
                             ..self.lib.request
                         };
                         self.lib.adjustment = Adjust::preset(n);
+                        self.lib.deep = matches!(n, 5 | 6 | 9);
+                        if self.lib.deep {
+                            self.lib.twain = true;
+                        }
                         self.show_live = true;
                     }
                 }
@@ -452,8 +467,19 @@ impl App {
                 });
             }
         }
+        if self.lib.twain && r.mode != Mode::Binario {
+            ui.checkbox(&mut self.lib.deep, "16 bits por canal (RGB de 48 bits)");
+        }
         ui.checkbox(&mut self.sim, "Usar simulador");
-        match r.estimate() {
+        let estimate = r.estimate().and_then(|(bytes, t)| {
+            if self.lib.twain {
+                let plan = scanstudio::transfer::Plan::new(*r, self.lib.deep)?;
+                Ok((bytes * (plan.bits / 8) as u64, t))
+            } else {
+                Ok((bytes, t))
+            }
+        });
+        match estimate {
             Ok((bytes, t)) => {
                 ui.small(format!(
                     "≈ {:.1} MB sin comprimir  ·  {:.0} s",

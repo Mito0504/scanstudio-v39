@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(windows)]
+use anyhow::Context;
+#[cfg(windows)]
 mod gui;
 use anyhow::{Result, ensure};
 use scanstudio::{files, process, scan};
@@ -30,7 +32,14 @@ fn self_test(dir: &std::path::Path) -> Result<()> {
 }
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--self-test")) {
+    let cmd = args.next();
+    #[cfg(windows)]
+    if cmd.as_deref() == Some(std::ffi::OsStr::new("--twain")) {
+        return scanstudio::twain::worker(
+            &args.next().context("Falta solicitud")?.to_string_lossy(),
+        );
+    }
+    if cmd.as_deref() == Some(std::ffi::OsStr::new("--self-test")) {
         return self_test(&std::path::PathBuf::from(
             args.next()
                 .ok_or_else(|| anyhow::anyhow!("Indique una carpeta nueva"))?,

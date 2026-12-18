@@ -2331,10 +2331,11 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "scanstudio"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "anyhow",
  "eframe",
+ "fax",
  "image",
  "lopdf",
  "png",
@@ -2344,6 +2345,7 @@ dependencies = [
  "tempfile",
  "tiff 0.10.3",
  "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
