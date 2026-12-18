@@ -1,8 +1,8 @@
-# ScanStudio V39 · Rust 2.0.0-alpha.1
+# ScanStudio V39 · Rust 2.0.0-alpha.2
 
-**Windows x64.** [Descargar la versión preliminar y su SHA-256](https://github.com/Mito0504/scanstudio-v39/releases/tag/v2.0.0-alpha.1) · [Uso, límites y compilación](RUST.md)
+**Windows x64.** [Descargar la versión preliminar y su SHA-256](https://github.com/Mito0504/scanstudio-v39/releases/tag/v2.0.0-alpha.2) · [Uso, límites y compilación](RUST.md)
 
-El nuevo ejecutable de escritorio está escrito en Rust y se puede probar sin escáner. La migración es parcial. Para Epson directo, TWAIN y las funciones avanzadas pendientes, conserve la versión estable. La biblioteca de la versión preliminar es independiente.
+El nuevo ejecutable de escritorio está escrito en Rust y se puede probar sin escáner. La migración es parcial. Para Epson directo y las funciones avanzadas pendientes, conserve la versión estable. La biblioteca de la versión preliminar es independiente.
 
 ---
 

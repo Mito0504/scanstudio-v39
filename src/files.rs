@@ -16,6 +16,10 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct Page {
     pub title: String,
+    #[serde(default)]
+    pub meta: crate::archive::Metadata,
+    #[serde(default)]
+    pub legacy: Option<String>,
     pub notes: String,
     pub dpi: u32,
     pub text: String,
@@ -29,6 +33,7 @@ pub struct Page {
 #[serde(default)]
 pub struct Library {
     pub pages: Vec<Page>,
+    pub active_series: String,
     pub request: Request,
     pub adjustment: Adjust,
     pub reference: Option<Bounds>,
@@ -91,6 +96,10 @@ impl Library {
             dpi,
             ..Default::default()
         };
+        if !self.active_series.trim().is_empty() {
+            page.meta
+                .insert("series".into(), self.active_series.trim().to_owned());
+        }
         page.edit(root, im)?;
         self.pages.push(page);
         self.save(root)
@@ -128,7 +137,13 @@ impl Page {
         }
     }
     pub fn description(&self) -> String {
-        format!("{}\n{}", self.title, self.notes)
+        let mut s = format!("{}\n{}", self.title, self.notes);
+        for (key, label) in crate::archive::FIELDS {
+            if !self.field(key).is_empty() {
+                s += &format!("\n{label}: {}", self.field(key));
+            }
+        }
+        s
     }
 }
 pub fn read(path: &Path) -> Result<Img> {
@@ -177,6 +192,7 @@ fn write_png(file: &mut File, im: &Img, p: &Page) -> Result<()> {
         yppu: ppm,
         unit: png::Unit::Meter,
     }));
+    enc.add_itxt_chunk("XML:com.adobe.xmp".into(), p.xmp())?;
     enc.add_itxt_chunk("Title".into(), p.title.clone())?;
     enc.add_itxt_chunk("Description".into(), p.notes.clone())?;
     let alpha = im.color().has_alpha();
@@ -234,11 +250,22 @@ pub fn export(path: &Path, im: &Img, p: &Page, quality: u8, replace: bool) -> Re
                 jpeg(&mut data, im, p.dpi, quality)?;
                 let desc = p.description();
                 ensure!(desc.len() <= 65533, "Descripción demasiado larga");
-                file.write_all(&data[..2])?;
+                let xmp = format!("http://ns.adobe.com/xap/1.0/\0{}", p.xmp());
+                ensure!(xmp.len() <= 65533, "Datos XMP demasiado largos");
+                // Mantener JFIF como primer segmento para los lectores de resolución.
+                let start = if data.starts_with(&[255, 216, 255, 224]) {
+                    4 + u16::from_be_bytes([data[4], data[5]]) as usize
+                } else {
+                    2
+                };
+                file.write_all(&data[..start])?;
+                file.write_all(&[255, 225])?;
+                file.write_all(&((xmp.len() + 2) as u16).to_be_bytes())?;
+                file.write_all(xmp.as_bytes())?;
                 file.write_all(&[255, 254])?;
                 file.write_all(&((desc.len() + 2) as u16).to_be_bytes())?;
                 file.write_all(desc.as_bytes())?;
-                file.write_all(&data[2..])?;
+                file.write_all(&data[start..])?;
             }
             "tiff" | "tif" => {
                 let desc = p
@@ -260,6 +287,7 @@ pub fn export(path: &Path, im: &Img, p: &Page, quality: u8, replace: bool) -> Re
                         im.height(),
                         p.dpi,
                         &desc,
+                        &p.xmp(),
                     );
                 }
                 let mut tiff = TiffEncoder::new(file)?.with_compression(Compression::Lzw);
@@ -270,6 +298,8 @@ pub fn export(path: &Path, im: &Img, p: &Page, quality: u8, replace: bool) -> Re
                         page.resolution(ResolutionUnit::Inch, Rational { n: p.dpi, d: 1 });
                         page.encoder()
                             .write_tag(Tag::ImageDescription, desc.as_str())?;
+                        page.encoder()
+                            .write_tag(Tag::Unknown(700), p.xmp().as_bytes())?;
                         page.write_data(&$data)?;
                     }};
                 }
@@ -337,9 +367,13 @@ pub fn pdf(root: &Path, pages: &[Page], path: &Path, quality: u8, replace: bool)
         parent,
         dictionary! {"Type"=>"Pages","Count"=>kids.len()as i64,"Kids"=>kids}.into(),
     );
-    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>parent});
+    let meta = doc.add_object(Stream::new(
+        dictionary! {"Type"=>"Metadata","Subtype"=>"XML"},
+        pages[0].xmp().into_bytes(),
+    ));
+    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>parent,"Metadata"=>meta});
     doc.trailer.set("Root", catalog);
-    let info=doc.add_object(dictionary!{"Title"=>lopdf::text_string(&pages[0].title),"Subject"=>lopdf::text_string(&pages[0].notes)});
+    let info=doc.add_object(dictionary!{"Title"=>lopdf::text_string(&pages[0].title),"Subject"=>lopdf::text_string(&pages[0].notes),"Author"=>lopdf::text_string(pages[0].field("creator")),"Keywords"=>lopdf::text_string(pages[0].field("keywords"))});
     doc.trailer.set("Info", info);
     atomic(path, replace, |out| {
         doc.save_to(out)?;

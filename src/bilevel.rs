@@ -42,10 +42,12 @@ pub fn tiff(
     h: u32,
     dpi: u32,
     description: &str,
+    xmp: &str,
 ) -> Result<()> {
     let mut enc = TiffEncoder::new(out)?;
     let mut dir = enc.image_directory()?;
     let start = dir.write_data(data)?;
+    dir.write_tag(Tag::Unknown(700), xmp.as_bytes())?;
     dir.write_tag(Tag::ImageWidth, w)?;
     dir.write_tag(Tag::ImageLength, h)?;
     dir.write_tag(Tag::BitsPerSample, 1u16)?;
@@ -73,7 +75,7 @@ mod tests {
         }));
         let mut file = tempfile::NamedTempFile::with_suffix(".tif")?;
         let data = encode(&im).unwrap();
-        tiff(file.as_file_mut(), &data, 303, 60, 300, "test")?;
+        tiff(file.as_file_mut(), &data, 303, 60, 300, "test", "test")?;
         let loaded = crate::files::read(file.path())?;
         assert_eq!(loaded.to_luma8().as_raw(), im.to_luma8().as_raw());
         Ok(())

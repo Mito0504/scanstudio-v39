@@ -1,3 +1,4 @@
+pub mod archive;
 mod bilevel;
 pub mod files;
 pub mod mosaic;

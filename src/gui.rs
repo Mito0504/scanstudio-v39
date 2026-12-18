@@ -233,6 +233,10 @@ impl App {
             let start = lib.pages.len();
             let dpi = lib.request.dpi;
             for path in paths {
+                if path.file_name().is_some_and(|p| p == "serie.json") {
+                    scanstudio::archive::import(lib, root, &path)?;
+                    continue;
+                }
                 let files = if path.is_dir() {
                     files::folder(&path)?
                 } else {
@@ -504,10 +508,33 @@ impl App {
             }
         }
         ui.separator();
+        ui.label("Serie para nuevas páginas");
+        ui.add(
+            TextEdit::singleline(&mut self.lib.active_series).hint_text("Nombre de libro o serie"),
+        );
         ui.label("Importar");
         ui.small("La resolución seleccionada se usa para importar y renderizar PDF.");
         if button(ui, "Abrir archivos…") {
             self.open()
+        }
+        if ui.button("Importar serie de Python…").clicked() {
+            let mut dialog = FileDialog::new().add_filter("serie.json", &["json"]);
+            if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+                let dir = PathBuf::from(base)
+                    .join("ScanStudio")
+                    .join("serie_en_curso");
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            if let Some(file) = dialog.pick_file() {
+                if file.file_name().is_some_and(|p| p == "serie.json") {
+                    self.import(vec![file]);
+                } else {
+                    self.error = true;
+                    self.status = "Elija el archivo serie.json de ScanStudio".into();
+                }
+            }
         }
         if button(ui, "Importar carpeta…") {
             self.folder()
@@ -634,7 +661,13 @@ impl App {
         let p = &mut self.lib.pages[self.index];
         ui.label("Título");
         ui.text_edit_singleline(&mut p.title);
-        ui.label("Fecha, lugar, personas y notas");
+        ui.collapsing("Serie, personas y otros datos", |ui| {
+            for (key, label) in scanstudio::archive::FIELDS {
+                ui.label(label);
+                ui.text_edit_singleline(p.meta.entry(key.into()).or_default());
+            }
+        });
+        ui.label("Notas");
         ui.add(TextEdit::multiline(&mut p.notes).desired_rows(2));
         ui.add(DragValue::new(&mut p.dpi).range(1..=9600).suffix(" ppp"));
         ui.separator();
@@ -718,6 +751,36 @@ impl App {
         if button(ui, "PDF de la página…") {
             self.output(true, false)
         }
+        let series = self.lib.pages[self.index].field("series").to_owned();
+        if !series.is_empty()
+            && ui
+                .button("PDF de esta serie…")
+                .on_hover_text(&series)
+                .clicked()
+        {
+            let quality = self.quality;
+            if let Some(mut path) = FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .set_file_name("Serie.pdf")
+                .save_file()
+            {
+                path.set_extension("pdf");
+                let replace = path.exists();
+                if replace && !confirm("¿Sustituir el PDF de destino?") {
+                    return;
+                }
+                self.task("Exportando serie", move |lib, root, _| {
+                    ensure!(!path.starts_with(root), "Elija otra carpeta de destino");
+                    let pages: Vec<_> = lib
+                        .pages
+                        .iter()
+                        .filter(|p| p.field("series") == series)
+                        .cloned()
+                        .collect();
+                    files::pdf(root, &pages, &path, quality, replace)
+                });
+            }
+        }
         if button(ui, "PDF de todo el lote…") {
             self.output(true, true)
         }
@@ -749,7 +812,7 @@ impl App {
                 });
             }
         });
-        let query = self.search.to_lowercase();
+        let query = self.search.trim().to_lowercase();
         ScrollArea::vertical().show(ui, |ui| {
             for i in 0..n {
                 let p = &self.lib.pages[i];
