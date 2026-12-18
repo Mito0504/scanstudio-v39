@@ -6,3 +6,4 @@ build.log
 *.spec
 *.dll
 .claude/
+/target/
