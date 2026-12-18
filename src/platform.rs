@@ -134,3 +134,99 @@ pub fn capture(r: Request) -> Result<DynamicImage> {
         }
     })
 }
+use windows::{
+    Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+    Globalization::Language,
+    Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
+    Media::Ocr::OcrEngine,
+    Storage::{
+        StorageFile,
+        Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
+    },
+};
+
+pub fn import_pdf(
+    path: &std::path::Path,
+    dpi: u32,
+    mut add: impl FnMut(DynamicImage, u32) -> Result<()>,
+) -> Result<()> {
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))?.get()?;
+    let doc = PdfDocument::LoadFromFileAsync(&file)?.get()?;
+    for n in 0..doc.PageCount()? {
+        let page = doc.GetPage(n)?;
+        let size = page.Size()?;
+        let w = (size.Width * dpi as f32 / 96.).round() as u32;
+        let h = (size.Height * dpi as f32 / 96.).round() as u32;
+        check(w, h)?;
+        let opts = PdfPageRenderOptions::new()?;
+        opts.SetDestinationWidth(w)?;
+        opts.SetDestinationHeight(h)?;
+        let stream = InMemoryRandomAccessStream::new()?;
+        page.RenderWithOptionsToStreamAsync(&stream, &opts)?.get()?;
+        let count = u32::try_from(stream.Size()?)?;
+        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+        ensure!(
+            reader.LoadAsync(count)?.get()? == count,
+            "Página incompleta"
+        );
+        let mut bytes = vec![0; count as usize];
+        reader.ReadBytes(&mut bytes)?;
+        page.Close()?;
+        add(image::load_from_memory(&bytes)?, n + 1)?;
+    }
+    Ok(())
+}
+
+pub fn ocr(im: &DynamicImage, lang: &str) -> Result<String> {
+    let language = Language::CreateLanguage(&HSTRING::from(lang))?;
+    ensure!(
+        OcrEngine::IsLanguageSupported(&language)?,
+        "Instale el idioma OCR {lang} en Windows."
+    );
+    let engine = OcrEngine::TryCreateFromLanguage(&language)?;
+    let max = OcrEngine::MaxImageDimension()?;
+    let g = if im.width().max(im.height()) > max {
+        im.thumbnail(max, max).into_luma8()
+    } else {
+        im.to_luma8()
+    };
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(&g)?;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &writer.DetachBuffer()?,
+        BitmapPixelFormat::Gray8,
+        g.width() as i32,
+        g.height() as i32,
+    )?;
+    let lines = engine.RecognizeAsync(&bitmap)?.get()?.Lines()?;
+    let mut text = String::new();
+    for i in 0..lines.Size()? {
+        text += &lines.GetAt(i)?.Text()?.to_string();
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+pub fn tesseract(im: &DynamicImage, lang: &str, dpi: u32) -> Result<String> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ocr.png");
+    im.save(&path)?;
+    let exe = std::path::Path::new(r"C:\Program Files\Tesseract-OCR\tesseract.exe");
+    let out = Command::new(if exe.is_file() {
+        exe
+    } else {
+        std::path::Path::new("tesseract.exe")
+    })
+    .creation_flags(0x08000000)
+    .arg(&path)
+    .args(["stdout", "--dpi", &dpi.to_string(), "-l", lang])
+    .output()
+    .context("Instale Tesseract OCR y el idioma seleccionado.")?;
+    ensure!(
+        out.status.success(),
+        "Tesseract: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
