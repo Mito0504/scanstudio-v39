@@ -1,0 +1,945 @@
+use anyhow::{Context as _, Result, ensure};
+use eframe::egui::{self as e, *};
+use image::{DynamicImage, GenericImageView};
+use rfd::FileDialog;
+use scanstudio::scan::Area;
+use scanstudio::{
+    files::{self, Library},
+    platform,
+    process::{self, Adjust},
+    scan::*,
+};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    thread::{self, JoinHandle},
+};
+
+pub fn run() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Falta LOCALAPPDATA")?)
+        .join("ScanStudio-Rust");
+    std::fs::create_dir_all(&root)?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("session.lock"))?;
+    lock.try_lock()
+        .context("Cierre la otra instancia de ScanStudio")?;
+    let library = Library::load(&root)
+        .context("No se pudo recuperar library.json. Se conservaron los originales.")?;
+    let viewport = ViewportBuilder::default()
+        .with_inner_size([1220., 810.])
+        .with_min_inner_size([980., 640.])
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
+            "../assets/scanstudio.png"
+        ))?);
+    eframe::run_native(
+        "ScanStudio  ·  V39 II",
+        eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        },
+        Box::new(move |cc| {
+            let mut style = (*cc.egui_ctx.style()).clone();
+            style.spacing.item_spacing = vec2(8., 9.);
+            style.spacing.button_padding = vec2(10., 6.);
+            style.spacing.slider_width = 110.;
+            cc.egui_ctx.set_style(style);
+            let mut app = App {
+                root,
+                lib: library,
+                index: 0,
+                job: None,
+                texture: None,
+                live: None,
+                base: None,
+                show_live: true,
+                dim: (0, 0),
+                crop: [0; 4],
+                tab: 0,
+                quality: 93,
+                sim: false,
+                search: String::new(),
+                lang: 0,
+                engine: 0,
+                vertical: false,
+                overlap: 0,
+                zoom: 1.,
+                format: 0,
+                status: "Listo".into(),
+                error: false,
+            };
+            app.task("Abriendo biblioteca", |_, _, _| Ok(()));
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("{err}"))
+}
+struct Report {
+    lib: Library,
+    index: usize,
+    preview: Option<(image::RgbaImage, (u32, u32))>,
+    status: Result<()>,
+}
+struct App {
+    root: PathBuf,
+    lib: Library,
+    index: usize,
+    job: Option<JoinHandle<Report>>,
+    texture: Option<TextureHandle>,
+    base: Option<DynamicImage>,
+    live: Option<(Adjust, Option<process::Bounds>, TextureHandle)>,
+    show_live: bool,
+    dim: (u32, u32),
+    crop: [u32; 4],
+    tab: usize,
+    quality: u8,
+    sim: bool,
+    search: String,
+    lang: usize,
+    engine: usize,
+    vertical: bool,
+    overlap: u32,
+    zoom: f32,
+    format: usize,
+    status: String,
+    error: bool,
+}
+const FORMATS: [&str; 4] = ["png", "jpg", "tiff", "txt"];
+const LANGS: [(&str, &str, &str); 5] = [
+    ("Español", "es", "spa"),
+    ("Inglés", "en", "eng"),
+    ("Francés", "fr", "fra"),
+    ("Alemán", "de", "deu"),
+    ("Español antiguo", "", "spa_old"),
+];
+fn button(ui: &mut Ui, text: &str) -> bool {
+    ui.add_sized(
+        [ui.available_width(), 36.],
+        Button::new(RichText::new(text).color(Color32::WHITE).strong())
+            .fill(Color32::from_rgb(0, 108, 116)),
+    )
+    .clicked()
+}
+fn select<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: &str,
+    val: &mut T,
+    choices: impl IntoIterator<Item = (T, String)>,
+) {
+    let choices: Vec<_> = choices.into_iter().collect();
+    let current = choices
+        .iter()
+        .find(|(v, _)| v == val)
+        .map(|(_, s)| s.as_str())
+        .unwrap_or("Elegir");
+    ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for (v, name) in choices {
+                ui.selectable_value(val, v, name);
+            }
+        });
+}
+fn confirm(title: &str) -> bool {
+    rfd::MessageDialog::new()
+        .set_title("ScanStudio")
+        .set_description(title)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+impl App {
+    fn task(
+        &mut self,
+        status: &str,
+        f: impl FnOnce(&mut Library, &Path, &mut usize) -> Result<()> + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        self.status = status.into();
+        self.error = false;
+        let (mut lib, root, mut index) = (self.lib.clone(), self.root.clone(), self.index);
+        self.job = Some(thread::spawn(move || {
+            let mut result = f(&mut lib, &root, &mut index);
+            if let Err(e) = lib.save(&root) {
+                result = Err(e.context("No se pudo guardar la biblioteca"))
+            }
+            index = index.min(lib.pages.len().saturating_sub(1));
+            let preview = if let Some(p) = lib.pages.get(index) {
+                match p.read(&root) {
+                    Ok(im) => {
+                        let thumb = im.thumbnail(1700, 1700).into_rgba8();
+                        Some((thumb, im.dimensions()))
+                    }
+                    Err(e) => {
+                        if result.is_ok() {
+                            result = Err(e);
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            Report {
+                lib,
+                index,
+                preview,
+                status: result,
+            }
+        }));
+    }
+    fn poll(&mut self, ctx: &e::Context) {
+        if self.job.as_ref().is_some_and(|j| j.is_finished()) {
+            let result = match self.job.take().unwrap().join() {
+                Ok(r) => {
+                    self.lib = r.lib;
+                    self.index = r.index;
+                    self.base = None;
+                    self.live = None;
+                    self.texture = r.preview.map(|(thumb, dim)| {
+                        let img = ColorImage::from_rgba_unmultiplied(
+                            [thumb.width() as usize, thumb.height() as usize],
+                            &thumb,
+                        );
+                        self.base = Some(DynamicImage::ImageRgba8(thumb).thumbnail(720, 720));
+                        self.dim = dim;
+                        self.crop = [0, 0, dim.0, dim.1];
+                        ctx.load_texture("page", img, TextureOptions::LINEAR)
+                    });
+                    r.status
+                }
+                Err(_) => Err(anyhow::anyhow!("Error interno en el proceso")),
+            };
+            self.error = result.is_err();
+            self.status = match result {
+                Ok(()) => "Listo".into(),
+                Err(err) => format!("{err:#}"),
+            };
+        }
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+    }
+    fn import(&mut self, paths: Vec<PathBuf>) {
+        self.task("Importando archivos", move |lib, root, i| {
+            let start = lib.pages.len();
+            let dpi = lib.request.dpi;
+            for path in paths {
+                let files = if path.is_dir() {
+                    files::folder(&path)?
+                } else {
+                    vec![path]
+                };
+                for path in files {
+                    let name = path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let add =
+                        |im: DynamicImage, n: u32| lib.add(root, &im, format!("{name} · {n}"), dpi);
+                    match files::ext(&path).as_str() {
+                        "pdf" => {
+                            let _apt = platform::Apartment::new()?;
+                            platform::import_pdf(&path, dpi, add)?;
+                        }
+                        "tiff" | "tif" => files::import_tiff(&path, add)?,
+                        _ => lib.add(
+                            root,
+                            &files::read(&path).with_context(|| path.display().to_string())?,
+                            name,
+                            dpi,
+                        )?,
+                    }
+                }
+            }
+            *i = start;
+            Ok(())
+        })
+    }
+    fn open(&mut self) {
+        if let Some(paths) = FileDialog::new()
+            .add_filter(
+                "Documentos e imágenes",
+                &[
+                    "pdf", "tif", "tiff", "png", "jpg", "jpeg", "bmp", "gif", "webp",
+                ],
+            )
+            .pick_files()
+        {
+            self.import(paths)
+        }
+    }
+    fn folder(&mut self) {
+        if let Some(dir) = FileDialog::new().pick_folder() {
+            self.import(vec![dir])
+        }
+    }
+    fn scan(&mut self) {
+        let sim = self.sim;
+        self.task(
+            if sim {
+                "Simulando captura"
+            } else {
+                "Escaneando con Epson"
+            },
+            move |lib, root, i| {
+                let r = lib.request;
+                let im = if sim {
+                    r.simulate()?
+                } else {
+                    let _apt = platform::Apartment::new()?;
+                    platform::capture(r)?
+                };
+                *i = lib.pages.len();
+                let name = if sim { "Simulación" } else { "Escaneo" };
+                let mut add = |img: &DynamicImage| {
+                    lib.add(
+                        root,
+                        img,
+                        format!("{name} {:04}", lib.pages.len() + 1),
+                        r.dpi,
+                    )
+                };
+                if matches!(r.area, Area::Libro | Area::Varias | Area::Auto) {
+                    for part in process::split(&im, r.area)? {
+                        add(&part)?;
+                    }
+                } else {
+                    add(&im)?;
+                }
+                Ok(())
+            },
+        )
+    }
+    fn edit(&mut self, f: impl FnOnce(DynamicImage) -> Result<DynamicImage> + Send + 'static) {
+        self.task("Procesando página", move |lib, root, i| {
+            let p = &mut lib.pages[*i];
+            let out = f(p.read(root)?)?;
+            p.edit(root, &out)
+        })
+    }
+    fn split(&mut self, area: Area) {
+        self.task("Separando páginas", move |lib, root, i| {
+            let p = lib.pages[*i].clone();
+            let parts = process::split(&p.read(root)?, area)?;
+            ensure!(
+                parts.len() > 1 || area == Area::Auto,
+                "No se detectaron dos originales"
+            );
+            *i = lib.pages.len();
+            for (n, part) in parts.into_iter().enumerate() {
+                lib.add(root, &part, format!("{} · {}", p.title, n + 1), p.dpi)?;
+            }
+            Ok(())
+        })
+    }
+    fn output(&mut self, pdf: bool, all: bool) {
+        let quality = self.quality;
+        let format = FORMATS[self.format];
+        if !pdf && all {
+            if let Some(dir) = FileDialog::new().pick_folder() {
+                self.task("Convirtiendo lote", move |lib, root, _| {
+                    files::batch(root, &lib.pages, &dir, format, quality)
+                });
+            }
+            return;
+        }
+        let suffix = if pdf { "pdf" } else { format };
+        if let Some(mut path) = FileDialog::new()
+            .add_filter(suffix, &[suffix])
+            .set_file_name(format!("ScanStudio.{suffix}"))
+            .save_file()
+        {
+            if files::ext(&path) != suffix {
+                path.set_extension(suffix);
+            }
+            let replace = path.exists();
+            if replace && !confirm("¿Sustituir el archivo de destino?") {
+                return;
+            }
+            if path.starts_with(&self.root) {
+                self.status = "Elija una carpeta fuera de la biblioteca interna".into();
+                self.error = true;
+                return;
+            }
+            self.task("Exportando", move |lib, root, i| {
+                let p = &lib.pages[*i];
+                if pdf {
+                    files::pdf(
+                        root,
+                        if all {
+                            &lib.pages
+                        } else {
+                            std::slice::from_ref(p)
+                        },
+                        &path,
+                        quality,
+                        replace,
+                    )
+                } else {
+                    files::export(&path, &p.read(root)?, p, quality, replace)
+                }
+            })
+        }
+    }
+    fn capture_panel(&mut self, ui: &mut Ui) {
+        ui.heading("Captura");
+        ui.label("Epson Perfection V39 II");
+        ComboBox::from_id_salt("profile")
+            .width(ui.available_width())
+            .selected_text("Cargar perfil…")
+            .show_ui(ui, |ui| {
+                for (n, (title, dpi, mode, area)) in PROFILES.into_iter().enumerate() {
+                    if ui.selectable_label(false, title).clicked() {
+                        self.lib.request = Request {
+                            dpi,
+                            mode,
+                            area,
+                            ..self.lib.request
+                        };
+                        self.lib.adjustment = Adjust::preset(n);
+                        self.show_live = true;
+                    }
+                }
+            });
+        ui.small("Los ajustes del perfil se aplican en Editar.");
+        let r = &mut self.lib.request;
+        select(
+            ui,
+            "dpi",
+            &mut r.dpi,
+            RESOLUTIONS.map(|d| (d, format!("{d} ppp"))),
+        );
+        select(
+            ui,
+            "mode",
+            &mut r.mode,
+            [
+                (Mode::Color, "Color".into()),
+                (Mode::Gris, "Grises".into()),
+                (Mode::Binario, "Blanco y negro".into()),
+            ],
+        );
+        select(
+            ui,
+            "area",
+            &mut r.area,
+            [
+                (Area::Cama, "Cristal completo"),
+                (Area::Carta, "Carta"),
+                (Area::A4, "A4"),
+                (Area::A5, "A5"),
+                (Area::Foto, "Foto 10 × 15 cm"),
+                (Area::Auto, "Recorte automático"),
+                (Area::Libro, "Libro abierto"),
+                (Area::Varias, "Varias fotos"),
+                (Area::Seleccion, "Selección manual"),
+            ]
+            .map(|(a, s)| (a, s.to_string())),
+        );
+        if r.area == Area::Seleccion {
+            for (label, v) in ["X", "Y", "Ancho", "Alto"].into_iter().zip(&mut r.rect) {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.add(DragValue::new(v).speed(0.1).range(0.0..=297.).suffix(" mm"));
+                });
+            }
+        }
+        ui.checkbox(&mut self.sim, "Usar simulador");
+        match r.estimate() {
+            Ok((bytes, t)) => {
+                ui.small(format!(
+                    "≈ {:.1} MB sin comprimir  ·  {:.0} s",
+                    bytes as f64 / 1e6,
+                    t
+                ));
+                if button(
+                    ui,
+                    if self.sim {
+                        "Simular captura"
+                    } else {
+                        "Escanear"
+                    },
+                ) {
+                    self.scan()
+                }
+            }
+            Err(err) => {
+                ui.colored_label(Color32::DARK_RED, err.to_string());
+            }
+        }
+        ui.separator();
+        ui.label("Importar");
+        ui.small("La resolución seleccionada se usa para importar y renderizar PDF.");
+        if button(ui, "Abrir archivos…") {
+            self.open()
+        }
+        if button(ui, "Importar carpeta…") {
+            self.folder()
+        }
+    }
+    fn adjustments(&mut self, ui: &mut Ui) {
+        ui.heading("Ajustes");
+        ui.checkbox(&mut self.show_live, "Vista previa de ajustes");
+        let a = &mut self.lib.adjustment;
+        ui.add(Slider::new(&mut a.brightness, -100..=100).text("Brillo"));
+        ui.add(Slider::new(&mut a.contrast, -90.0..=100.).text("Contraste"));
+        ui.add(Slider::new(&mut a.gamma, 0.1..=3.).text("Gamma"));
+        ui.add(Slider::new(&mut a.saturation, 0.0..=2.).text("Saturación"));
+        ui.add(Slider::new(&mut a.angle, -15.0..=15.).text("Ángulo"));
+        ui.add(Slider::new(&mut a.threshold, 0..=255).text("Umbral B/N"));
+        ui.checkbox(&mut a.adaptive, "B/N adaptativo");
+        ui.checkbox(&mut a.dust, "Reducir polvo");
+        ui.checkbox(&mut a.mono, "Escala de grises");
+        ui.checkbox(&mut a.levels, "Niveles automáticos");
+        ui.checkbox(&mut a.balance, "Balance por canal");
+        ui.checkbox(&mut a.sharp, "Enfocar");
+        ui.checkbox(&mut a.noise, "Reducir ruido");
+        ui.checkbox(&mut a.descreen, "Destramar");
+        ui.checkbox(&mut a.clean, "Blanquear fondo");
+        ui.checkbox(&mut a.gutter, "Aclarar lomo");
+        ui.checkbox(&mut a.deskew, "Enderezar texto");
+        let (adj, reference) = (*a, self.lib.reference);
+        if ui.button("Restablecer ajustes").clicked() {
+            *a = Adjust::default();
+        }
+        if reference.is_some() {
+            if ui.button("Quitar referencia").clicked() {
+                self.lib.reference = None;
+            }
+        } else if ui.button("Fijar referencia de color").clicked() {
+            self.task("Calculando referencia", |lib, root, i| {
+                lib.reference = Some(process::levels(&lib.pages[*i].read(root)?, true));
+                lib.adjustment.balance = true;
+                Ok(())
+            })
+        }
+        if button(ui, "Aplicar a la página") && adj != Adjust::default() {
+            self.show_live = false;
+            self.edit(move |im| Ok(process::apply(im, adj, reference)))
+        }
+        if ui.button("Aplicar al lote").clicked()
+            && adj != Adjust::default()
+            && confirm(
+                "¿Aplicar estos ajustes a todas las páginas? Se borrará el texto OCR de las páginas editadas.",
+            )
+        {
+            self.show_live = false;
+            self.task("Ajustando lote", move |lib, root, _| {
+                for p in &mut lib.pages {
+                    let im = process::apply(p.read(root)?, adj, reference);
+                    p.edit(root, &im)?;
+                }
+                Ok(())
+            })
+        }
+    }
+    fn geometry(&mut self, ui: &mut Ui) {
+        ui.heading("Encuadre");
+        ui.horizontal(|ui| {
+            if ui.button("Girar 90°").clicked() {
+                self.edit(|im| Ok(im.rotate90()))
+            }
+            if ui.button("Girar 270°").clicked() {
+                self.edit(|im| Ok(im.rotate270()))
+            }
+        });
+        ui.label("Recorte en píxeles");
+        for (label, v) in ["X", "Y", "Ancho", "Alto"].into_iter().zip(&mut self.crop) {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.add(DragValue::new(v));
+            });
+        }
+        if button(ui, "Recortar") {
+            let rect = self.crop;
+            self.edit(move |im| process::crop(&im, rect));
+        }
+        ui.separator();
+        ui.label("Crear páginas nuevas");
+        for (area, label) in [
+            (Area::Auto, "Recorte automático"),
+            (Area::Libro, "Separar libro"),
+            (Area::Varias, "Separar fotos"),
+        ] {
+            if ui.button(label).clicked() {
+                self.split(area)
+            }
+        }
+        ui.separator();
+        ui.label("Foto grande por partes");
+        ui.small("Ordene las tomas de izquierda a derecha o de arriba abajo. Use 0 para detectar el solapamiento.");
+        ui.checkbox(&mut self.vertical, "Unión vertical");
+        ui.add(Slider::new(&mut self.overlap, 0..=80).suffix(" %"));
+        if button(ui, "Unir con la siguiente") {
+            let (v, o) = (self.vertical, self.overlap);
+            self.task("Uniendo tomas", move |lib, root, i| {
+                let a = &lib.pages[*i];
+                let b = lib.pages.get(*i + 1).context("Falta la siguiente toma")?;
+                ensure!(a.dpi == b.dpi, "Las resoluciones deben coincidir");
+                let im = process::join(&a.read(root)?, &b.read(root)?, v, o)?;
+                let dpi = a.dpi;
+                *i = lib.pages.len();
+                lib.add(root, &im, "Panorámica".into(), dpi)
+            })
+        }
+    }
+    fn output_panel(&mut self, ui: &mut Ui) {
+        ui.heading("Datos de archivo");
+        let p = &mut self.lib.pages[self.index];
+        ui.label("Título");
+        ui.text_edit_singleline(&mut p.title);
+        ui.label("Fecha, lugar, personas y notas");
+        ui.add(TextEdit::multiline(&mut p.notes).desired_rows(2));
+        ui.add(DragValue::new(&mut p.dpi).range(1..=9600).suffix(" ppp"));
+        ui.separator();
+        ui.label("Reconocimiento de texto");
+        select(
+            ui,
+            "lang",
+            &mut self.lang,
+            LANGS.iter().enumerate().map(|(n, l)| (n, l.0.to_string())),
+        );
+        select(
+            ui,
+            "engine",
+            &mut self.engine,
+            [
+                (0, "Windows".into()),
+                (1, "Tesseract".into()),
+                (2, "Tesseract + inglés".into()),
+            ],
+        );
+        ui.horizontal(|ui| {
+            for (all, label) in [(false, "Leer página"), (true, "Leer lote")] {
+                if ui.button(label).clicked() {
+                    let (lang, engine) = (LANGS[self.lang], self.engine);
+                    self.task("Reconociendo texto", move |lib, root, i| {
+                        let _apt = if engine == 0 {
+                            Some(platform::Apartment::new()?)
+                        } else {
+                            None
+                        };
+                        for (n, p) in lib.pages.iter_mut().enumerate() {
+                            if all || n == *i {
+                                let im = p.read(root)?;
+                                p.text = if engine == 0 {
+                                    ensure!(
+                                        !lang.1.is_empty(),
+                                        "Use Tesseract para español antiguo"
+                                    );
+                                    platform::ocr(&im, lang.1)?
+                                } else {
+                                    let mut code = lang.2.to_owned();
+                                    if engine == 2 && code != "eng" {
+                                        code += "+eng"
+                                    }
+                                    platform::tesseract(&im, &code, p.dpi)?
+                                };
+                            }
+                        }
+                        Ok(())
+                    })
+                }
+            }
+        });
+        ui.add(
+            TextEdit::multiline(&mut self.lib.pages[self.index].text)
+                .desired_rows(4)
+                .hint_text("Texto OCR editable"),
+        );
+        ui.separator();
+        ui.heading("Exportar");
+        select(
+            ui,
+            "format",
+            &mut self.format,
+            FORMATS
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.to_uppercase())),
+        );
+        ui.add(Slider::new(&mut self.quality, 35..=100).text("JPEG / PDF"));
+        if button(ui, "Guardar página…") {
+            self.output(false, false)
+        }
+        if button(ui, "Convertir lote…") {
+            self.output(false, true)
+        }
+        if button(ui, "PDF de la página…") {
+            self.output(true, false)
+        }
+        if button(ui, "PDF de todo el lote…") {
+            self.output(true, true)
+        }
+    }
+    fn list(&mut self, ui: &mut Ui) {
+        let n = self.lib.pages.len();
+        ui.heading(format!("Lote  ·  {n}"));
+        ui.add(TextEdit::singleline(&mut self.search).hint_text("Buscar en datos y OCR"));
+        if n == 0 {
+            ui.label("Sin páginas");
+            return;
+        }
+        ui.horizontal(|ui| {
+            let i = self.index;
+            if ui.add_enabled(i > 0, Button::new("Subir")).clicked() {
+                self.lib.pages.swap(i, i - 1);
+                self.index -= 1;
+            }
+            if ui.add_enabled(i + 1 < n, Button::new("Bajar")).clicked() {
+                self.lib.pages.swap(i, i + 1);
+                self.index += 1;
+            }
+            if ui.button("Quitar").clicked()
+                && confirm("¿Quitar la página del lote? Su copia local se conserva.")
+            {
+                self.task("Actualizando lote", |lib, _, i| {
+                    lib.pages.remove(*i);
+                    Ok(())
+                });
+            }
+        });
+        let query = self.search.to_lowercase();
+        ScrollArea::vertical().show(ui, |ui| {
+            for i in 0..n {
+                let p = &self.lib.pages[i];
+                if !query.is_empty()
+                    && !p.description().to_lowercase().contains(&query)
+                    && !p.text.to_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                if ui
+                    .selectable_label(self.index == i, format!("{:02}   {}", i + 1, p.title))
+                    .clicked()
+                {
+                    self.index = i;
+                    self.task("Abriendo página", |_, _, _| Ok(()));
+                }
+            }
+        });
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &e::Context, _: &mut eframe::Frame) {
+        self.poll(ctx);
+        let busy = self.job.is_some();
+        let has = !self.lib.pages.is_empty();
+        if !has {
+            self.tab = 0;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if busy {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            } else if let Err(e) = self.lib.save(&self.root) {
+                self.error = true;
+                self.status = e.to_string();
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+        }
+        if !busy {
+            let dropped = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect::<Vec<_>>()
+            });
+            if !dropped.is_empty() {
+                self.import(dropped);
+            }
+        }
+        ctx.set_visuals(if self.lib.dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        });
+        TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                if busy {
+                    ui.disable();
+                }
+                ui.heading("ScanStudio");
+                ui.small("V39 II   /   RUST α");
+                ui.separator();
+                for (n, label) in ["Capturar", "Editar", "Encuadre", "OCR y salida"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    ui.add_enabled_ui(has || n == 0, |ui| {
+                        ui.selectable_value(&mut self.tab, n, label);
+                    });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.checkbox(&mut self.lib.dark, "Oscuro");
+                    if ui
+                        .add_enabled(
+                            has && self.lib.pages[self.index].versions.len() > 1,
+                            Button::new("Deshacer edición"),
+                        )
+                        .clicked()
+                    {
+                        self.task("Deshaciendo", |lib, _, i| {
+                            lib.pages[*i].undo();
+                            Ok(())
+                        });
+                    }
+                });
+            });
+            ui.add_space(6.);
+        });
+        TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if busy {
+                    ui.spinner();
+                }
+                if self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, &self.status);
+                } else {
+                    ui.label(&self.status);
+                }
+                if has {
+                    ui.separator();
+                    ui.label(format!(
+                        "{} × {} px   /   {} ppp",
+                        self.dim.0, self.dim.1, self.lib.pages[self.index].dpi
+                    ));
+                }
+            });
+        });
+        SidePanel::left("pages")
+            .default_width(214.)
+            .width_range(205.0..=320.)
+            .show(ctx, |ui| {
+                if busy {
+                    ui.disable();
+                }
+                ui.add_space(10.);
+                self.list(ui)
+            });
+        SidePanel::right("tools").exact_width(276.).show(ctx, |ui| {
+            if busy {
+                ui.disable();
+            }
+            ui.add_space(10.);
+            ScrollArea::vertical()
+                .id_salt(self.tab)
+                .show(ui, |ui| match self.tab {
+                    0 => self.capture_panel(ui),
+                    1 => self.adjustments(ui),
+                    2 => self.geometry(ui),
+                    _ => self.output_panel(ui),
+                });
+        });
+        CentralPanel::default().show(ctx, |ui| {
+            if busy {
+                ui.disable();
+            }
+            let adj = self.lib.adjustment;
+            let reference = self.lib.reference;
+            let preview = self.tab == 1 && self.show_live && adj != Adjust::default();
+            if preview
+                && let Some(base) = &self.base
+                && self
+                    .live
+                    .as_ref()
+                    .is_none_or(|(a, r, _)| *a != adj || *r != reference)
+            {
+                let thumb = process::apply(base.clone(), adj, reference).into_rgb8();
+                let pixels =
+                    ColorImage::from_rgb([thumb.width() as usize, thumb.height() as usize], &thumb);
+                self.live = Some((
+                    adj,
+                    reference,
+                    ctx.load_texture("preview", pixels, TextureOptions::LINEAR),
+                ));
+            }
+            let view = if preview {
+                self.live.as_ref().map(|(_, _, tex)| tex)
+            } else {
+                self.texture.as_ref()
+            };
+            if let Some(tex) = view {
+                ui.horizontal(|ui| {
+                    ui.label(if preview {
+                        "Ajustes sin aplicar"
+                    } else {
+                        "Vista"
+                    });
+                    ui.add(Slider::new(&mut self.zoom, 0.25..=4.0).suffix("×"));
+                    if ui.button("Ajustar").clicked() {
+                        self.zoom = 1.;
+                    }
+                });
+                let avail = ui.available_size();
+                let size = tex.size_vec2();
+                let size = size * (avail.x / size.x).min(avail.y / size.y) * self.zoom;
+                ScrollArea::both().show(ui, |ui| {
+                    ui.add_space(((avail.y - size.y) * 0.5).max(0.));
+                    ui.horizontal(|ui| {
+                        ui.add_space(((avail.x - size.x) * 0.5).max(0.));
+                        let rect = ui.image((tex.id(), size)).rect;
+                        if self.tab == 2 {
+                            let [x, y, w, h] = self.crop;
+                            let sx = size.x / self.dim.0 as f32;
+                            let sy = size.y / self.dim.1 as f32;
+                            ui.painter().rect_stroke(
+                                Rect::from_min_size(
+                                    rect.min + vec2(x as f32 * sx, y as f32 * sy),
+                                    vec2(w as f32 * sx, h as f32 * sy),
+                                ),
+                                0.,
+                                Stroke::new(2., Color32::LIGHT_BLUE),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    });
+                });
+            } else if !busy {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.23);
+                    ui.heading(RichText::new("Digitaliza tu archivo").size(26.).strong());
+                    ui.label("Conecta tu Epson o arrastra archivos aquí.");
+                    ui.add_space(15.);
+                    for (label, area) in [
+                        ("Escanear documento", Area::Cama),
+                        ("Escanear libro", Area::Libro),
+                        ("Separar varias fotos", Area::Varias),
+                    ] {
+                        if ui.add_sized([235., 38.], Button::new(label)).clicked() {
+                            self.lib.request.area = area;
+                            self.scan();
+                        }
+                    }
+                    if ui
+                        .add_sized([235., 38.], Button::new("Editar o convertir archivos"))
+                        .clicked()
+                    {
+                        self.open();
+                    }
+                    if ui.link("Probar sin escáner").clicked() {
+                        self.sim = true;
+                        self.lib.request = Request {
+                            area: Area::Varias,
+                            dpi: 150,
+                            ..Default::default()
+                        };
+                        self.scan();
+                    }
+                });
+            }
+        });
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+    }
+}

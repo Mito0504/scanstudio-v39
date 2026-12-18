@@ -1,10 +1,14 @@
+type Rgb16Image = image::ImageBuffer<image::Rgb<u16>, Vec<u16>>;
 use crate::scan::{Area, check};
 use anyhow::{Result, ensure};
 use image::{DynamicImage as Img, GenericImageView, GrayImage, Rgb};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
 pub struct Adjust {
+    pub dust: bool,
+    pub adaptive: bool,
     pub brightness: i32,
     pub contrast: f32,
     pub gamma: f32,
@@ -25,6 +29,8 @@ impl Default for Adjust {
     fn default() -> Self {
         Self {
             brightness: 0,
+            dust: false,
+            adaptive: false,
             contrast: 0.,
             gamma: 1.,
             saturation: 1.,
@@ -48,6 +54,8 @@ impl Adjust {
             levels: matches!(index, 3 | 4 | 6 | 8),
             balance: index == 6,
             noise: index == 6,
+            dust: index == 6,
+            adaptive: index == 1,
             sharp: matches!(index, 0 | 2 | 3 | 4 | 6 | 8 | 9),
             clean: index < 3,
             deskew: index < 3,
@@ -136,6 +144,85 @@ fn skew(im: &Img) -> f32 {
     }
     best.1
 }
+// Filtro de mediana selectivo. Corrige puntos aislados y conserva trazos y bordes.
+fn dust(im: &mut Rgb16Image) {
+    let (w, h) = im.dimensions();
+    if w < 3 || h < 3 {
+        return;
+    }
+    let mut above = im.rows().next().unwrap().copied().collect::<Vec<_>>();
+    for y in 1..h - 1 {
+        let mut left = im[(0, y)];
+        for x in 1..w - 1 {
+            let i = x as usize;
+            let center = im[(x, y)];
+            let around = [
+                above[i - 1],
+                above[i],
+                above[i + 1],
+                left,
+                im[(x + 1, y)],
+                im[(x - 1, y + 1)],
+                im[(x, y + 1)],
+                im[(x + 1, y + 1)],
+            ];
+            for c in 0..3 {
+                let mut values = around.map(|p| p[c]);
+                values.sort_unstable();
+                if center[c].abs_diff(values[4]) > 8500 && values[6] - values[1] < 5500 {
+                    im[(x, y)][c] = values[4];
+                }
+            }
+            above[i - 1] = left;
+            left = center;
+        }
+        above[w as usize - 2] = left;
+        above[w as usize - 1] = im[(w - 1, y)];
+    }
+}
+
+// Umbral local con ventana deslizante. Memoria auxiliar proporcional al ancho.
+fn adaptive(im: &mut Rgb16Image) {
+    let (w, h) = im.dimensions();
+    let r = (w / 60).clamp(4, 64);
+    let mut columns = vec![0u64; w as usize];
+    let mut original = std::collections::VecDeque::<Vec<u16>>::new();
+    let mut bottom = 0;
+    for y in 0..h {
+        if y > r {
+            for (c, v) in columns.iter_mut().zip(original.pop_front().unwrap()) {
+                *c -= v as u64;
+            }
+        }
+        while bottom < (y + r + 1).min(h) {
+            let row = (0..w).map(|x| im[(x, bottom)][0]).collect::<Vec<_>>();
+            for (c, &v) in columns.iter_mut().zip(&row) {
+                *c += v as u64;
+            }
+            original.push_back(row);
+            bottom += 1;
+        }
+        let mut sum = 0;
+        for x in 0..w {
+            if x == 0 {
+                sum = columns[..(r + 1).min(w) as usize].iter().sum();
+            } else if x + r < w {
+                sum += columns[(x + r) as usize];
+            }
+            if x > r {
+                sum -= columns[(x - r - 1) as usize];
+            }
+            let count = original.len() as u64 * ((x + r + 1).min(w) - x.saturating_sub(r)) as u64;
+            let v = im[(x, y)][0] as u64;
+            im[(x, y)] = Rgb([if v > 4000 && v * 100 * count >= sum * 88 {
+                65535
+            } else {
+                0
+            }; 3]);
+        }
+    }
+}
+
 pub fn apply(mut im: Img, a: Adjust, reference: Option<Bounds>) -> Img {
     if a == Adjust::default() {
         return im;
@@ -155,6 +242,9 @@ pub fn apply(mut im: Img, a: Adjust, reference: Option<Bounds>) -> Img {
         [[0, 65535]; 3]
     };
     let mut data = im.into_rgb16();
+    if a.dust {
+        dust(&mut data);
+    }
     let tables: Vec<Vec<f32>> = bounds
         .into_iter()
         .map(|[lo, hi]| {
@@ -191,7 +281,9 @@ pub fn apply(mut im: Img, a: Adjust, reference: Option<Bounds>) -> Img {
         let rgb: [f32; 3] = std::array::from_fn(|i| tables[i][p[i] as usize] * shade[x as usize]);
         let y = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
         for i in 0..3 {
-            let v = if a.threshold > 0 {
+            let v = if a.adaptive {
+                y
+            } else if a.threshold > 0 {
                 if y * 255. >= a.threshold as f32 {
                     1.
                 } else {
@@ -206,6 +298,9 @@ pub fn apply(mut im: Img, a: Adjust, reference: Option<Bounds>) -> Img {
             };
             p[i] = (v * 65535.).round() as u16;
         }
+    }
+    if a.adaptive {
+        adaptive(&mut data);
     }
     let out = Img::ImageRgb16(data);
     if deep { out } else { out.into_rgb8().into() }
@@ -419,4 +514,18 @@ mod tests {
             im.rotate90()
         );
     }
+}
+
+#[test]
+fn restoration() {
+    let mut image = Rgb16Image::from_pixel(32, 40, Rgb([50000; 3]));
+    image[(7, 7)] = Rgb([0; 3]);
+    dust(&mut image);
+    assert_eq!(image[(7, 7)][0], 50000);
+    for y in 1..39 {
+        image[(7, y)] = Rgb([9000; 3]);
+    }
+    adaptive(&mut image);
+    assert_eq!(image[(7, 25)][0], 0);
+    assert_eq!(image[(20, 25)][0], 65535);
 }

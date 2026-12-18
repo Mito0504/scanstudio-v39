@@ -103,7 +103,7 @@ pub fn capture(r: Request) -> Result<DynamicImage> {
     let img = match img {
         Ok(img) => img,
         Err(e) => {
-            dir.keep();
+            let _ = dir.keep();
             return Err(e);
         }
     };
@@ -115,7 +115,7 @@ pub fn capture(r: Request) -> Result<DynamicImage> {
         && img.width() > ox
         && img.height() > oy)
     {
-        dir.keep();
+        let _ = dir.keep();
         anyhow::bail!(
             "Captura incompleta conservada en {}",
             std::path::Path::new(&path).display()
