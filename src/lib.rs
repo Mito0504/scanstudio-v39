@@ -1,5 +1,6 @@
 pub mod archive;
 mod bilevel;
+pub mod book;
 pub mod capture;
 #[cfg(windows)]
 pub mod epson;
@@ -11,6 +12,7 @@ pub mod ocr;
 pub mod platform;
 pub mod process;
 pub mod scan;
+mod strip_pdf;
 pub mod strips;
 pub mod transfer;
 #[cfg(windows)]

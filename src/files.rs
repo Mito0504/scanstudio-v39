@@ -175,17 +175,47 @@ pub fn ext(p: &Path) -> String {
         .to_string_lossy()
         .to_lowercase()
 }
-pub fn folder(path: &Path) -> Result<Vec<PathBuf>> {
+pub fn import_gif(path: &Path, mut add: impl FnMut(Img, u32) -> Result<()>) -> Result<()> {
+    use image::AnimationDecoder;
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(File::open(path)?))?;
+    let (w, h) = decoder.dimensions();
+    check(w, h)?;
+    let mut n = 0;
+    for frame in decoder.into_frames() {
+        n += 1;
+        add(Img::ImageRgba8(frame?.into_buffer()), n)?;
+    }
+    ensure!(n > 0, "El GIF no contiene imágenes");
+    Ok(())
+}
+pub fn folder(path: &Path, recursive: bool, library: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    for entry in fs::read_dir(path)? {
-        let path = entry?.path();
-        if path.is_file()
-            && matches!(
-                ext(&path).as_str(),
-                "jpg" | "jpeg" | "bmp" | "gif" | "png" | "tif" | "tiff" | "webp" | "pdf"
-            )
-        {
-            paths.push(path)
+    let library = fs::canonicalize(library)?;
+    let mut pending = vec![path.to_path_buf()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(dir) = pending.pop() {
+        let real = fs::canonicalize(&dir)?;
+        if real.starts_with(&library) || !seen.insert(real) {
+            continue;
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let child = entry.path();
+            if kind.is_dir()
+                && recursive
+                && !entry.file_name().eq_ignore_ascii_case("Originales")
+                && ext(&child) != "scanstudio"
+            {
+                pending.push(child);
+            } else if kind.is_file()
+                && matches!(
+                    ext(&child).as_str(),
+                    "jpg" | "jpeg" | "bmp" | "gif" | "png" | "tif" | "tiff" | "webp" | "pdf"
+                )
+            {
+                paths.push(child);
+            }
         }
     }
     paths.sort();
@@ -332,8 +362,23 @@ pub fn export(path: &Path, im: &Img, p: &Page, quality: u8, replace: bool) -> Re
                     _ => write_tiff!(colortype::RGB8, im.to_rgb8()),
                 }
             }
+            "webp" => {
+                use image::ImageEncoder;
+                ensure!(
+                    im.width() <= 16383 && im.height() <= 16383,
+                    "WebP admite hasta 16 383 píxeles por lado"
+                );
+                let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(file);
+                encoder.set_icc_profile(SRGB.to_vec())?;
+                encoder.write_image(
+                    &im.to_rgba8(),
+                    im.width(),
+                    im.height(),
+                    image::ExtendedColorType::Rgba8,
+                )?;
+            }
             "txt" => file.write_all(p.text.as_bytes())?,
-            _ => anyhow::bail!("Use PNG, TIFF, JPG o TXT"),
+            _ => anyhow::bail!("Use PNG, TIFF, JPG, WebP o TXT"),
         }
         Ok(())
     })
@@ -515,7 +560,7 @@ pub fn import_tiff(path: &Path, mut add: impl FnMut(Img, u32) -> Result<()>) -> 
 
 pub fn batch(root: &Path, pages: &[Page], dir: &Path, format: &str, quality: u8) -> Result<()> {
     ensure!(
-        matches!(format, "jpg" | "tiff" | "png" | "txt"),
+        matches!(format, "jpg" | "tiff" | "png" | "webp" | "txt"),
         "Formato no compatible"
     );
     let paths: Vec<_> = (1..=pages.len())
@@ -548,5 +593,37 @@ fn multiple_tiff() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(values, [10, 20]);
+    Ok(())
+}
+
+#[test]
+fn folder_gif_webp() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for d in ["library", "Originales", "sub", "job.png.scanstudio"] {
+        fs::create_dir(root.join(d))?;
+        fs::write(root.join(d).join("skip.png"), [])?;
+    }
+    let src = root.join("test.gif");
+    let mut gif = image::codecs::gif::GifEncoder::new(File::create(&src)?);
+    for v in [0, 255] {
+        gif.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+            5,
+            4,
+            image::Rgba([v, 0, 0, 255]),
+        )))?;
+    }
+    drop(gif);
+    assert_eq!(folder(root, false, &root.join("library"))?.len(), 1);
+    assert_eq!(folder(root, true, &root.join("library"))?.len(), 2);
+    let mut count = 0;
+    import_gif(&src, |im, n| {
+        count += 1;
+        let path = root.join(format!("page-{n}.webp"));
+        export(&path, &im, &Page::default(), 95, false)?;
+        assert_eq!(read(&path)?.to_rgba8(), im.to_rgba8());
+        Ok(())
+    })?;
+    assert_eq!(count, 2);
     Ok(())
 }

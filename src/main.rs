@@ -66,7 +66,7 @@ fn run() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("Falta el original"))?;
         let output = args
             .next()
-            .ok_or_else(|| anyhow::anyhow!("Falta el destino PNG"))?;
+            .ok_or_else(|| anyhow::anyhow!("Falta el destino PNG, TIFF o PDF"))?;
         let dpi = args
             .next()
             .ok_or_else(|| anyhow::anyhow!("Falta la resolución"))?

@@ -149,30 +149,15 @@ pub fn render(
     }
     let src = Source::open(input)?;
     let (w, h, deep) = (src.w, src.h, src.deep);
-    files::atomic(destination, false, |file| {
-        let mut out = BufWriter::new(file);
-        let mut encoder = files::png_rgb(&mut out, w, h)?;
-        encoder.set_depth(if deep {
-            png::BitDepth::Sixteen
-        } else {
-            png::BitDepth::Eight
-        });
-        let ppm = (dpi as f32 / 0.0254).round() as u32;
-        encoder.set_pixel_dims(Some(png::PixelDimensions {
-            xppu: ppm,
-            yppu: ppm,
-            unit: png::Unit::Meter,
-        }));
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header()?;
-        let mut stream = writer.stream_writer_with_size(1 << 20)?;
+    ensure!(dpi > 0, "Resolución no válida");
+    let produce = |send: &mut dyn FnMut(&[u8]) -> Result<()>| -> Result<()> {
         let stride = w as usize * if deep { 6 } else { 3 };
         let block = (8_000_000 / w).clamp(24, 512);
         let mut data = Vec::new();
         let mut skip = 0usize;
         src.rows(|y, line| {
             if a == Adjust::default() {
-                stream.write_all(line)?;
+                send(line)?;
                 return Ok(());
             }
             data.extend_from_slice(line);
@@ -202,10 +187,10 @@ pub fn render(
                     {
                         buf.clear();
                         buf.extend(row.iter().flat_map(|v| v.to_be_bytes()));
-                        stream.write_all(&buf)?;
+                        send(&buf)?;
                     }
                 } else {
-                    stream.write_all(&edited.as_bytes()[skip * stride..end * stride])?;
+                    send(&edited.as_bytes()[skip * stride..end * stride])?;
                 }
                 if y + 1 < h {
                     data.drain(..(end - 8) * stride);
@@ -214,6 +199,59 @@ pub fn render(
             }
             Ok(())
         })?;
+        Ok(())
+    };
+    match files::ext(destination).as_str() {
+        "tif" | "tiff" => {
+            return files::atomic(destination, false, |file| {
+                let size = w as usize * if deep { 6 } else { 3 } * 32;
+                let mut buffer = Vec::with_capacity(size);
+                crate::large::write_tiff(file, w, h, dpi, deep, |emit| {
+                    produce(&mut |mut bytes| {
+                        while !bytes.is_empty() {
+                            let n = (size - buffer.len()).min(bytes.len());
+                            buffer.extend_from_slice(&bytes[..n]);
+                            bytes = &bytes[n..];
+                            if buffer.len() == size {
+                                emit(&buffer)?;
+                                buffer.clear();
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    if !buffer.is_empty() {
+                        emit(&buffer)?;
+                    }
+                    Ok(())
+                })
+            });
+        }
+        "pdf" => {
+            return files::atomic(destination, false, |file| {
+                crate::strip_pdf::write(file, w, h, dpi, deep, produce)
+            });
+        }
+        "png" => {}
+        _ => bail!("Elija un PNG, TIFF o PDF"),
+    }
+    files::atomic(destination, false, |file| {
+        let mut out = BufWriter::new(file);
+        let mut encoder = files::png_rgb(&mut out, w, h)?;
+        encoder.set_depth(if deep {
+            png::BitDepth::Sixteen
+        } else {
+            png::BitDepth::Eight
+        });
+        let ppm = (dpi as f32 / 0.0254).round() as u32;
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: ppm,
+            yppu: ppm,
+            unit: png::Unit::Meter,
+        }));
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        let mut stream = writer.stream_writer_with_size(1 << 20)?;
+        produce(&mut |bytes| Ok(stream.write_all(bytes)?))?;
         stream.finish()?;
         writer.finish()?;
         out.flush()?;
@@ -240,13 +278,27 @@ mod tests {
         };
         for format in ["png", "tiff"] {
             let input = dir.path().join(format!("image.{format}"));
-            let out = dir.path().join(format!("{format}.png"));
-            files::export(&input, &im, &page, 92, false)?;
-            render(&input, &out, 600, a, None)?;
-            assert_eq!(
-                files::read(&out)?.as_bytes(),
-                process::apply(im.clone(), a, None).as_bytes()
-            );
+            for target in ["png", "tiff", "pdf"] {
+                let out = dir.path().join(format!("out-{format}.{target}"));
+                if !input.exists() {
+                    files::export(&input, &im, &page, 92, false)?;
+                }
+                render(&input, &out, 600, a, None)?;
+                if target == "pdf" {
+                    let pdf = lopdf::Document::load(&out)?;
+                    assert_eq!(pdf.get_pages().len(), 1);
+                    assert_eq!(
+                        pdf.get_page_images(*pdf.get_pages().get(&1).unwrap())?
+                            .len(),
+                        5
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    files::read(&out)?.as_bytes(),
+                    process::apply(im.clone(), a, None).as_bytes()
+                );
+            }
         }
         Ok(())
     }

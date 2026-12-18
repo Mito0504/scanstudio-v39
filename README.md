@@ -1,8 +1,10 @@
-# ScanStudio V39 · Rust 2.0.0-alpha.2
+# ScanStudio V39 · Rust 2.0.0-beta.1
 
-**Windows x64.** [Descargar la versión preliminar y su SHA-256](https://github.com/Mito0504/scanstudio-v39/releases/tag/v2.0.0-alpha.2) · [Uso, límites y compilación](RUST.md)
+**[Descargar ScanStudio.exe y su SHA-256 para Windows x64](https://github.com/Mito0504/scanstudio-v39/releases/tag/v2.0.0-beta.1)** · [Guía de uso, pruebas y compilación](RUST.md)
 
-El nuevo ejecutable de escritorio está escrito en Rust y se puede probar sin escáner. La migración es parcial. Para Epson directo y las funciones avanzadas pendientes, conserve la versión estable. La biblioteca de la versión preliminar es independiente.
+La aplicación de escritorio en Rust incluye simulador, WIA, TWAIN, Epson directo experimental, captura por zonas, edición, OCR y búsqueda local de rostros. El ejecutable incluye los modelos para trabajar sin conexión. Es una versión preliminar sin firma digital. Falta probar el V39 II físico en Windows.
+
+La edición estable 1.4.5 sigue disponible en [main](https://github.com/Mito0504/scanstudio-v39/tree/main). Las instrucciones a partir de aquí corresponden a Python. Las diferencias con la beta se detallan en la [guía de Rust](RUST.md#diferencias-con-la-edición-python).
 
 ---
 

@@ -232,55 +232,63 @@ impl Grid {
                     out.flush()?;
                 }
                 "tif" | "tiff" => {
-                    macro_rules! encode {
-                        ($encoder:expr) => {{
-                            // write_strip de tiff 0.10 no inicia la compresión.
-                            let mut enc = $encoder;
-                            macro_rules! setup {
-                                ($kind:ty) => {{
-                                    let mut frame =
-                                        enc.new_image::<$kind>(self.width, self.height)?;
-                                    frame.rows_per_strip(32)?;
-                                    frame
-                                        .encoder()
-                                        .write_tag(tiff::tags::Tag::Unknown(34675), files::SRGB)?;
-                                    frame.resolution(
-                                        ResolutionUnit::Inch,
-                                        Rational { n: dpi, d: 1 },
-                                    );
-                                    frame
-                                }};
-                            }
-                            if self.job.deep {
-                                let mut frame = setup!(colortype::RGB16);
-                                self.strips(dir, |buf| {
-                                    let words = buf
-                                        .chunks_exact(2)
-                                        .map(|v| u16::from_be_bytes([v[0], v[1]]))
-                                        .collect::<Vec<_>>();
-                                    Ok(frame.write_strip(&words)?)
-                                })?;
-                                frame.finish()?;
-                            } else {
-                                let mut frame = setup!(colortype::RGB8);
-                                self.strips(dir, |buf| Ok(frame.write_strip(buf)?))?;
-                                frame.finish()?;
-                            }
-                        }};
-                    }
-                    let max =
-                        self.width as u64 * self.height as u64 * if self.job.deep { 9 } else { 5 };
-                    if max > 4_000_000_000 {
-                        encode!(TiffEncoder::new_big(file)?)
-                    } else {
-                        encode!(TiffEncoder::new(file)?)
-                    }
+                    write_tiff(file, self.width, self.height, dpi, self.job.deep, |emit| {
+                        self.strips(dir, emit)
+                    })?;
                 }
                 _ => anyhow::bail!("Elija PNG o TIFF"),
             }
             Ok(())
         })
     }
+}
+pub(crate) fn write_tiff(
+    file: &mut File,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    deep: bool,
+    produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
+) -> Result<()> {
+    macro_rules! encode {
+        ($encoder:expr) => {{
+            // write_strip de tiff 0.10 no inicia la compresión.
+            let mut enc = $encoder;
+            macro_rules! setup {
+                ($kind:ty) => {{
+                    let mut frame = enc.new_image::<$kind>(width, height)?;
+                    frame.rows_per_strip(32)?;
+                    frame
+                        .encoder()
+                        .write_tag(tiff::tags::Tag::Unknown(34675), files::SRGB)?;
+                    frame.resolution(ResolutionUnit::Inch, Rational { n: dpi, d: 1 });
+                    frame
+                }};
+            }
+            if deep {
+                let mut frame = setup!(colortype::RGB16);
+                produce(&mut |buf| {
+                    let words = buf
+                        .chunks_exact(2)
+                        .map(|v| u16::from_be_bytes([v[0], v[1]]))
+                        .collect::<Vec<_>>();
+                    Ok(frame.write_strip(&words)?)
+                })?;
+                frame.finish()?;
+            } else {
+                let mut frame = setup!(colortype::RGB8);
+                produce(&mut |buf| Ok(frame.write_strip(buf)?))?;
+                frame.finish()?;
+            }
+        }};
+    }
+    let max = width as u64 * height as u64 * if deep { 9 } else { 5 };
+    if max > 4_000_000_000 {
+        encode!(TiffEncoder::new_big(file)?)
+    } else {
+        encode!(TiffEncoder::new(file)?)
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

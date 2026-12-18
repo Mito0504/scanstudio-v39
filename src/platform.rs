@@ -292,3 +292,52 @@ pub fn recognize(
     ensure!(!results.is_empty(), "{}", errors.join(" · "));
     Ok((crate::ocr::combine(results)?, names.join(" + ")))
 }
+
+pub fn searchable_pdf(
+    root: &std::path::Path,
+    pages: &[crate::files::Page],
+    dest: &std::path::Path,
+    quality: u8,
+    replace: bool,
+    language: &str,
+) -> Result<()> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("original.pdf");
+    let output = temp.path().join("ocr.pdf");
+    let mut images = pages.to_vec();
+    for page in &mut images {
+        page.text.clear();
+        page.words.clear();
+    }
+    crate::files::pdf(root, &images, &input, quality, false)?;
+    let result = Command::new("ocrmypdf.exe")
+        .creation_flags(0x08000000)
+        .args(["-l", language, "--output-type", "pdf", "--optimize", "0"])
+        .arg(input)
+        .arg(&output)
+        .output()
+        .context("Instale OCRmyPDF y agregue ocrmypdf.exe a PATH.")?;
+    ensure!(
+        result.status.success(),
+        "OCRmyPDF: {}",
+        String::from_utf8_lossy(&result.stderr)
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>()
+    );
+    let doc = lopdf::Document::load(&output)?;
+    ensure!(
+        doc.get_pages().len() == pages.len(),
+        "OCRmyPDF devolvió un número de páginas distinto"
+    );
+    drop(doc);
+    crate::files::atomic(dest, replace, |f| {
+        std::io::copy(&mut std::fs::File::open(output)?, f)?;
+        Ok(())
+    })
+}

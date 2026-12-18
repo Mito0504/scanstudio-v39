@@ -59,6 +59,10 @@ pub fn run() -> Result<()> {
                 show_live: true,
                 dim: (0, 0),
                 crop: [0; 4],
+                spine: 50,
+                horizontal: false,
+                external_ocr: false,
+                recursive: false,
                 tab: 0,
                 quality: 93,
                 sim: false,
@@ -97,6 +101,10 @@ struct App {
     show_live: bool,
     dim: (u32, u32),
     crop: [u32; 4],
+    spine: u32,
+    horizontal: bool,
+    external_ocr: bool,
+    recursive: bool,
     tab: usize,
     quality: u8,
     sim: bool,
@@ -111,7 +119,7 @@ struct App {
     status: String,
     error: bool,
 }
-const FORMATS: [&str; 4] = ["png", "jpg", "tiff", "txt"];
+const FORMATS: [&str; 5] = ["png", "jpg", "tiff", "webp", "txt"];
 const LANGS: [(&str, &str, &str); 5] = [
     ("Español", "es", "spa"),
     ("Inglés", "en", "eng"),
@@ -232,6 +240,7 @@ impl App {
         }
     }
     fn import(&mut self, paths: Vec<PathBuf>) {
+        let recursive = self.recursive;
         self.task("Importando archivos", move |lib, root, i| {
             let start = lib.pages.len();
             let dpi = lib.request.dpi;
@@ -241,7 +250,7 @@ impl App {
                     continue;
                 }
                 let files = if path.is_dir() {
-                    files::folder(&path)?
+                    files::folder(&path, recursive, root)?
                 } else {
                     vec![path]
                 };
@@ -269,6 +278,7 @@ impl App {
                             platform::import_pdf(&path, dpi, add)?;
                         }
                         "tiff" | "tif" => files::import_tiff(&path, add)?,
+                        "gif" => files::import_gif(&path, add)?,
                         _ => lib.add(
                             root,
                             &files::read(&path).with_context(|| path.display().to_string())?,
@@ -404,10 +414,15 @@ impl App {
             p.edit(root, &out)
         })
     }
-    fn split(&mut self, area: Area) {
+    fn split(&mut self, area: Area, manual: Option<(bool, u32)>) {
         self.task("Separando páginas", move |lib, root, i| {
             let p = lib.pages[*i].clone();
-            let parts = process::split(&p.read(root)?, area)?;
+            let im = p.read(root)?;
+            let parts = if let Some((horizontal, percent)) = manual {
+                scanstudio::book::split(&im, horizontal, percent)?
+            } else {
+                process::split(&im, area)?
+            };
             ensure!(
                 parts.len() > 1 || area == Area::Auto,
                 "No se detectaron dos originales"
@@ -422,6 +437,14 @@ impl App {
     fn output(&mut self, pdf: bool, all: bool) {
         let quality = self.quality;
         let format = FORMATS[self.format];
+        if all
+            && self.lib.pages.iter().any(|p| p.original.is_some())
+            && !confirm(
+                "Este lote contiene vistas reducidas. Para guardar los originales completos use Editar. ¿Exportar el lote con las vistas reducidas?",
+            )
+        {
+            return;
+        }
         if !pdf && all {
             if let Some(dir) = FileDialog::new().pick_folder() {
                 self.task("Convirtiendo lote", move |lib, root, _| {
@@ -448,20 +471,21 @@ impl App {
                 self.error = true;
                 return;
             }
+            let external = self.external_ocr;
+            let language = LANGS[self.lang].2;
             self.task("Exportando", move |lib, root, i| {
                 let p = &lib.pages[*i];
                 if pdf {
-                    files::pdf(
-                        root,
-                        if all {
-                            &lib.pages
-                        } else {
-                            std::slice::from_ref(p)
-                        },
-                        &path,
-                        quality,
-                        replace,
-                    )
+                    let pages = if all {
+                        &lib.pages[..]
+                    } else {
+                        std::slice::from_ref(p)
+                    };
+                    if external {
+                        platform::searchable_pdf(root, pages, &path, quality, replace, language)
+                    } else {
+                        files::pdf(root, pages, &path, quality, replace)
+                    }
                 } else {
                     files::export(&path, &p.read(root)?, p, quality, replace)
                 }
@@ -663,6 +687,7 @@ impl App {
                 }
             }
         }
+        ui.checkbox(&mut self.recursive, "Incluir subcarpetas");
         if button(ui, "Importar carpeta…") {
             self.folder()
         }
@@ -688,6 +713,7 @@ impl App {
         ui.checkbox(&mut a.clean, "Blanquear fondo");
         ui.checkbox(&mut a.gutter, "Aclarar lomo");
         ui.checkbox(&mut a.deskew, "Enderezar texto");
+        ui.checkbox(&mut a.dewarp, "Corregir renglones curvos");
         let (adj, reference) = (*a, self.lib.reference);
         if ui.button("Restablecer ajustes").clicked() {
             *a = Adjust::default();
@@ -706,10 +732,13 @@ impl App {
         if let Some(original) = self.lib.pages[self.index].original.clone() {
             ui.separator();
             ui.small("Los cambios en la vista no modifican el original. Use los ajustes actuales sobre el original para guardar a tamaño completo.");
-            if button(ui, "Procesar original a PNG…")
+            ui.small("Escriba la extensión .png, .tiff o .pdf para elegir el formato. El PDF grande usa JPEG sin OCR.");
+            if button(ui, "Procesar original completo…")
                 && let Some(mut path) = FileDialog::new().set_file_name("Completa.png").save_file()
             {
-                path.set_extension("png");
+                if path.extension().is_none() {
+                    path.set_extension("png");
+                }
                 let dpi = self.lib.pages[self.index].dpi;
                 self.task("Procesando por franjas", move |_, root, _| {
                     ensure!(!path.starts_with(root), "Elija otra carpeta de destino");
@@ -747,7 +776,21 @@ impl App {
                 self.edit(|im| Ok(im.rotate270()))
             }
         });
+        if button(ui, "Orientar por texto") {
+            self.task("Comparando cuatro orientaciones", |lib, root, i| {
+                let p = &mut lib.pages[*i];
+                let im = p.read(root)?;
+                let rotated = match scanstudio::vision::orientation(&im)? {
+                    90 => im.rotate90(),
+                    180 => im.rotate180(),
+                    270 => im.rotate270(),
+                    _ => return Ok(()),
+                };
+                p.edit(root, &rotated)
+            });
+        }
         ui.label("Recorte en píxeles");
+        ui.small("Arrastre sobre la imagen para marcar el recorte.");
         for (label, v) in ["X", "Y", "Ancho", "Alto"].into_iter().zip(&mut self.crop) {
             ui.horizontal(|ui| {
                 ui.label(label);
@@ -766,9 +809,21 @@ impl App {
             (Area::Varias, "Separar fotos"),
         ] {
             if ui.button(label).clicked() {
-                self.split(area)
+                self.split(area, None)
             }
         }
+        ui.separator();
+        ui.collapsing("Separar libro manualmente", |ui| {
+            ui.checkbox(&mut self.horizontal, "Lomo horizontal");
+            ui.add(
+                Slider::new(&mut self.spine, 1..=99)
+                    .suffix(" %")
+                    .text("Posición"),
+            );
+            if button(ui, "Separar en dos páginas") {
+                self.split(Area::Libro, Some((self.horizontal, self.spine)))
+            }
+        });
         ui.separator();
         ui.label("Foto grande por partes");
         ui.small("Ordene las tomas de izquierda a derecha o de arriba abajo. Use 0 para detectar el solapamiento.");
@@ -979,6 +1034,10 @@ impl App {
         if button(ui, "Convertir lote…") {
             self.output(false, true)
         }
+        ui.checkbox(&mut self.external_ocr, "Releer PDF con OCRmyPDF");
+        if self.external_ocr {
+            ui.small("Requiere OCRmyPDF instalado. El PDF usará texto nuevo en el idioma elegido y omitirá las correcciones manuales.");
+        }
         if button(ui, "PDF de la página…") {
             self.output(true, false)
         }
@@ -1000,6 +1059,8 @@ impl App {
                 if replace && !confirm("¿Sustituir el PDF de destino?") {
                     return;
                 }
+                let external = self.external_ocr;
+                let language = LANGS[self.lang].2;
                 self.task("Exportando serie", move |lib, root, _| {
                     ensure!(!path.starts_with(root), "Elija otra carpeta de destino");
                     let pages: Vec<_> = lib
@@ -1008,7 +1069,11 @@ impl App {
                         .filter(|p| p.field("series") == series)
                         .cloned()
                         .collect();
-                    files::pdf(root, &pages, &path, quality, replace)
+                    if external {
+                        platform::searchable_pdf(root, &pages, &path, quality, replace, language)
+                    } else {
+                        files::pdf(root, &pages, &path, quality, replace)
+                    }
                 });
             }
         }
@@ -1237,7 +1302,13 @@ impl eframe::App for App {
                     ui.add_space(((avail.y - size.y) * 0.5).max(0.));
                     ui.horizontal(|ui| {
                         ui.add_space(((avail.x - size.x) * 0.5).max(0.));
-                        let rect = ui.image((tex.id(), size)).rect;
+                        let response =
+                            ui.add(e::Image::new((tex.id(), size)).sense(if self.tab == 2 {
+                                Sense::drag()
+                            } else {
+                                Sense::hover()
+                            }));
+                        let rect = response.rect;
                         if self.tab == 4 {
                             for (i, f) in self.lib.pages[self.index].faces.iter().enumerate() {
                                 let [x, y, w, h] = f.rect;
@@ -1261,9 +1332,32 @@ impl eframe::App for App {
                             }
                         }
                         if self.tab == 2 {
-                            let [x, y, w, h] = self.crop;
                             let sx = size.x / self.dim.0 as f32;
                             let sy = size.y / self.dim.1 as f32;
+                            if response.dragged()
+                                && let Some((start, end)) = ui.input(|i| {
+                                    i.pointer.press_origin().zip(i.pointer.interact_pos())
+                                })
+                            {
+                                let selection = Rect::from_two_pos(start, end).intersect(rect);
+                                if selection.is_positive() {
+                                    let min = selection.min - rect.min;
+                                    let max = selection.max - rect.min;
+                                    let x = (min.x / sx) as u32;
+                                    let y = (min.y / sy) as u32;
+                                    self.crop = [
+                                        x,
+                                        y,
+                                        ((max.x / sx).ceil() as u32)
+                                            .min(self.dim.0)
+                                            .saturating_sub(x),
+                                        ((max.y / sy).ceil() as u32)
+                                            .min(self.dim.1)
+                                            .saturating_sub(y),
+                                    ];
+                                }
+                            }
+                            let [x, y, w, h] = self.crop;
                             ui.painter().rect_stroke(
                                 Rect::from_min_size(
                                     rect.min + vec2(x as f32 * sx, y as f32 * sy),

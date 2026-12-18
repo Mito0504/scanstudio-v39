@@ -1,53 +1,65 @@
-# ScanStudio 2 para Windows x64 · 2.0.0-alpha.2
+# ScanStudio 2.0.0-beta.1 para Windows x64
 
-Esta edición de escritorio se compila desde `src/` con Rust. El ejecutable no necesita Python. Para las funciones aún en migración se conserva la edición 1.4.5 en la rama main. Las dos bibliotecas están separadas.
+[Descarga de la beta y suma SHA-256](https://github.com/Mito0504/scanstudio-v39/releases/tag/v2.0.0-beta.1) · [Código Rust](src/) · [Origen y licencias de los modelos](assets/ai/README.md)
 
 ## Primer uso
 
-1. Descargue **ScanStudio.exe** de la versión preliminar de GitHub. Es un binario sin firma. Compruebe su SHA-256 con `Get-FileHash .\ScanStudio.exe` y compárelo con el publicado. Requiere Windows 10/11 x64 y OpenGL compatible con eframe.
-2. Elija **Probar sin escáner**. Aparecerán dos fotos simuladas en el lote. En **OCR y salida** puede guardarlas o crear un PDF con ambas.
-3. Para el equipo real, instale el controlador de Epson y compruebe que Windows detecta el V39 II. Desmarque **Usar simulador**, seleccione un perfil y pulse **Escanear**. Elija WIA para captura estándar o TWAIN x64 para pedir 16 bits por canal. Los perfiles Archivo, Restaurar foto y Ampliación seleccionan TWAIN automáticamente.
-4. Ajuste el orden con **Subir** y **Bajar**. Los perfiles cargan ajustes que se confirman en **Editar**. **Encuadre** permite girar, recortar y separar páginas. Las herramientas de separación sobre imágenes importadas añaden resultados al final del lote. Quite las páginas sobrantes antes de exportar.
-5. En **OCR y salida** elija idioma, lea una página o el lote y revise el texto. Windows necesita el paquete de idioma OCR instalado. Tesseract es opcional y requiere los modelos elegidos, por ejemplo spa, eng o spa_old. Las ediciones de píxeles invalidan el texto OCR. Exporte antes cualquier corrección manual que quiera preservar.
-6. Para convertir el lote elija una carpeta sin archivos ScanStudio-0001, etc. La conversión no sobrescribe resultados existentes. La exportación individual usa un archivo temporal en el mismo directorio y solicita confirmación para sustituir el destino.
+1. Guarde **ScanStudio.exe** y **SHA256SUMS.txt** en la misma carpeta. El ejecutable está sin firmar. Desde PowerShell, compruebe que el valor de `(Get-FileHash .\ScanStudio.exe -Algorithm SHA256).Hash` coincide con el publicado.
+2. Abra el programa en Windows 10 u 11 x64 con un controlador de gráficos compatible con OpenGL. La aplicación y los modelos incluidos funcionan sin Python. La inferencia local puede requerir Microsoft Visual C++ Redistributable 2015–2022 x64.
+3. Seleccione **Probar sin escáner** para obtener dos fotos simuladas. En **OCR y salida** guarde una imagen o genere un PDF de todo el lote.
+4. Para usar el V39 II, instale Epson Scan 2 x64, desactive el simulador, cargue un perfil y compruebe el controlador. Empiece con una selección pequeña a 300 ppp. Los ajustes del perfil se confirman en **Editar**.
+5. Haga una copia de la biblioteca antes de cambiar de versión. Las versiones de Rust comparten la carpeta `%LOCALAPPDATA%\ScanStudio-Rust`. La biblioteca de Python está separada.
 
-## Novedades y uso
+## Captura y recuperación
 
-- **TWAIN x64 experimental.** Requiere TWAIN DSM de 64 bits instalado en System32 y la fuente de Epson Scan 2 de 64 bits. La app valida la profundidad, el área y la resolución devueltas por el controlador. Si el equipo rechaza 48 bits, desmarque la opción o cambie a WIA. La captura se ejecuta en un proceso separado. A los 180 segundos sin datos se detiene el proceso. Si hay filas completas dentro de la selección se añaden al lote como INCOMPLETO. Revise la toma antes de volver a escanear. Esta edición no reanuda el carro en la fila interrumpida.
-- **Fotografías.** Varias fotos corrige inclinaciones de hasta 25° cuando detecta un contorno claro. Para componer dos tomas elija Encuadre → Corregir giro y exposición → Unir con la siguiente. Use la misma resolución, giros pequeños, 30–50 % de solapamiento y una zona común con detalle. El algoritmo estima rotación y traslación por correlación a varias escalas. La corrección de exposición es global. Los márgenes sin datos se rellenan en blanco.
-- **OCR combinado.** La lectura principal fija el orden y las posiciones. Se comparan las palabras por ubicación, votos y confianza usando Tesseract en el idioma elegido, Tesseract con inglés y el OCR disponible de Windows. El panel muestra las lecturas utilizadas. Si sólo está disponible un motor se conserva su lectura. Revise las tildes. Al corregir el texto manualmente se descartan las coordenadas y el PDF lo coloca por líneas.
-- **Series.** Escriba un nombre de serie en Capturar antes de añadir páginas o edítelo en OCR y salida → Serie, personas y otros datos. El botón PDF de esta serie exporta únicamente las páginas con ese nombre, en el orden del lote. El buscador incluye los campos del archivo. Al exportar se incrusta XMP en PNG, TIFF, JPEG y PDF. El PDF toma los datos de la primera página.
-- **Importación de 1.4.5.** En Capturar → Importar serie de Python elija `%LOCALAPPDATA%\ScanStudio\serie_en_curso\serie.json`. Se copian las imágenes PNG originales en orden, resolución y datos de archivo. Se omiten los identificadores ya presentes. Los ajustes de edición sin aplicar y las rutas de guardado de Python no se transfieren. La serie original sigue intacta. Guarde una copia de su biblioteca antes de cambiar de versión.
+| Modo | Uso |
+|---|---|
+| Windows WIA | Captura estándar mediante la API de escáneres de Windows. La aplicación comprueba la resolución ofrecida. |
+| TWAIN x64 | Requiere TWAIN DSM de 64 bits en System32 y la fuente de Epson de 64 bits. Algunos perfiles solicitan 16 bits por canal. Si el controlador solo admite 8, desactive la opción. |
+| Epson directo | Experimental. Requiere la biblioteca de Epson Scan 2 x64 6.7.92 en su carpeta predeterminada. Usa 300, 600, 1200, 2400 o 4800 ppp nativos y ajusta la imagen a la resolución elegida. Para otra versión seleccione TWAIN o WIA. |
+| Color rápido | Disponible en color desde 600 ppp. Combina el detalle en gris con una pasada en color a menor resolución. No mueva el original. Si falla el color, se conserva la parte disponible en gris y hay que repetir la toma. |
 
-## Datos y límites
+TWAIN y Epson directo se ejecutan en un proceso separado. Si se interrumpe la transferencia, revise la página **INCOMPLETO**. Cuando se hayan recuperado filas útiles, el botón **Continuar toma incompleta** permite capturar lo que falta. Compruebe la unión antes de editar. Las ediciones invalidan la reanudación de esa página.
 
-Las páginas y sus versiones PNG se guardan localmente en `%LOCALAPPDATA%\ScanStudio-Rust`, con el orden, datos, texto OCR y preferencias en `library.json`. Haga una copia de la carpeta completa con la aplicación cerrada. **Quitar** saca una página del índice y deja su copia local. Las versiones antiguas ocupan espacio hasta que se eliminen manualmente. Las operaciones de lote pueden completarse parcialmente si falla una página. Los archivos de origen se mantienen independientes.
+### Imágenes grandes
 
-| Lote | Implementado | Pendiente frente a Python |
-|---|---|---|
-| 1 · Captura | Perfiles, zonas, estimaciones, validación, simulador, WIA, TWAIN x64, solicitud RGB de 48 bits y rescate parcial | Prueba física, Epson directo, reanudación y color rápido |
-| 2 · Procesamiento | Niveles, referencia de color, brillo, contraste, gamma, saturación, vista previa, filtro de polvo, umbral adaptativo, enderezado de texto, lomo, recorte, separación y unión con giro | Restauración avanzada, dewarping, detección de páginas giradas, unión SIFT/ECC, trabajo por bloques |
-| 3 · Archivo | Biblioteca, búsqueda, deshacer, importación de carpetas, TIFF multipágina, PDF, series, XMP, OCR combinado de Windows y Tesseract, PNG, TIFF LZW/G4, JPG, TXT y PDF | Reconocimiento facial, PaddleOCR, OCRmyPDF, gestión ICC y formatos especiales |
-| 4 · Escritorio | Interfaz en español, temas, arrastrar archivos, operaciones en segundo plano y binario x64 | Paridad con los asistentes avanzados y validación en Windows real |
+- Para más de 150 MP o cuando el ancho supera el límite del controlador, use **Guardar o continuar por zonas**. Elija un PNG o TIFF nuevo. Reserve el espacio indicado para las zonas y la salida. El TIFF por franjas se guarda sin compresión y usa BigTIFF si se acerca al límite de TIFF clásico.
+- Pulse **Pausar tras esta zona** para interrumpir la captura. No borre la carpeta contigua con sufijo `.scanstudio`. Para continuar, seleccione los mismos ajustes y el mismo destino sin mover el original. Se reutilizan las zonas terminadas. La carpeta temporal se retira cuando se completa el archivo.
+- El lote muestra una **vista reducida**. Conserve el archivo original en su ruta. Los botones habituales de exportación usan la vista. En **Editar → Procesar original completo** indique un nombre nuevo terminado en `.png`, `.tiff` o `.pdf`. Se aplican los ajustes actuales al original. PNG y TIFF preservan 8 o 16 bits por canal. El PDF grande usa franjas JPEG de 8 bits sin OCR.
+- La lectura por franjas admite PNG RGB sin entrelazar y TIFF RGB de una página organizado en franjas. Desactive giro, enderezado, corrección de renglones, lomo y umbral adaptativo para este modo. La captura por zonas guarda la selección sin dividirla automáticamente en páginas.
 
-- Máximo de 150 millones de píxeles por imagen. En alta resolución elija una selección pequeña. A 4800 ppp el cristal completo supera el límite. TWAIN admite un ancho máximo de 31 200 píxeles y puede requerir ampliar selecciones menores de una pulgada. La memoria intermedia puede ser varias veces mayor que el tamaño de captura.
-- Para varias fotos use fondo liso, deje espacio entre ellas y libre la esquina superior izquierda. Para libros coloque el lomo vertical cerca del centro. Para unir fotos sin la corrección de giro alinee las tomas sin rotación, con igual altura (igual ancho si son verticales) y solapamiento visible. Cero activa la estimación automática.
-- El valor de ppp de captura se usa al importar. Revíselo en cada página antes de imprimir. Los PDF se rasterizan al importar. El PDF usa JPEG de 8 bits y texto invisible en alfabeto latino. PDF y TIFF usan CCITT G4 de un bit sin pérdida cuando los píxeles son sólo negros o blancos, la entrada es de 8 bits sin transparencia y el ancho no supera 32 767 px. Para conservar precisión elija PNG o TIFF de 16 bits si la fuente lo permite. Revise cualquier edición antes de descartar los originales.
+## Edición, archivo y búsqueda
 
-## Compilar y verificar
+- **Encuadre** permite marcar un recorte arrastrando sobre la vista o introducir sus coordenadas. Para separar un libro con lomo vertical cercano al centro use la detección automática. La separación manual admite un lomo horizontal y una posición en porcentaje. **Orientar por texto** compara cuatro giros con PaddleOCR y requiere una lectura concluyente. Para corregir líneas curvas en una página separada use **Editar → Corregir renglones curvos**.
+- Para separar fotografías deje huecos y use un fondo uniforme. La unión de dos tomas admite desplazamiento, giros pequeños y ajuste de exposición. Use la misma resolución y un solapamiento de 30 a 50 % con detalle visible. Las herramientas de separación y unión añaden páginas al lote. Compruebe su orden antes de exportar.
+- Importe archivos o arrastre carpetas. **Incluir subcarpetas** omite la biblioteca interna, las carpetas Originales y las zonas temporales. Se admiten GIF y TIFF de varias páginas. Los PDF se rasterizan en Windows a la resolución elegida. Revise los ppp antes de imprimir.
+- Para recuperar una serie de Python elija **Capturar → Importar serie de Python** y seleccione `%LOCALAPPDATA%\ScanStudio\serie_en_curso\serie.json`. Se copian las imágenes en orden, su resolución y sus datos de archivo. Se omiten identificadores repetidos. Los ajustes pendientes y rutas de guardado de Python quedan en la serie original.
+- El nombre de serie permite filtrar y exportar un PDF por serie. PNG, TIFF, JPEG y PDF ordinarios incorporan XMP. Los PDF toman los datos de la primera página. Las salidas RGB ordinarias de estos formatos se etiquetan con sRGB. La aplicación no transforma perfiles de entrada arbitrarios.
+- **OCR y salida** ofrece PaddleOCR latino integrado, Windows con el paquete de idioma correspondiente y Tesseract opcional con los modelos elegidos. El modo combinado compara lecturas por ubicación. Revise el texto y las tildes. Una corrección manual sustituye las posiciones por palabra por texto por líneas. Editar píxeles invalida el OCR. **Releer PDF con OCRmyPDF** requiere instalar esa herramienta y sus dependencias en PATH. Genera texto nuevo e ignora las correcciones manuales.
+- **Personas** analiza solo al pulsar el botón. YuNet y SFace funcionan localmente. Los rectángulos, vectores y nombres se almacenan en `library.json`. Verifique las sugerencias antes de aceptarlas. **Borrar análisis del lote** elimina los datos faciales de la biblioteca activa. Los nombres copiados a metadatos y los archivos ya exportados permanecen.
+- **Convertir lote** guarda PNG, TIFF, JPG, WebP o TXT con numeración sin sobrescribir. WebP usa 8 bits sin pérdida y admite hasta 16 383 píxeles por lado. El PDF ordinario usa JPEG o CCITT G4. TIFF y PDF usan G4 para documentos de 8 bits estrictamente blancos y negros, sin transparencia, de hasta 32 767 píxeles de ancho.
+- Para respaldar la biblioteca cierre la aplicación y copie toda la carpeta de Rust junto con los originales grandes vinculados. **Quitar** retira una página del índice y deja su imagen local. Las versiones antiguas ocupan espacio. Si se interrumpe un lote pueden quedar páginas ya procesadas.
 
-Con Rust 1.91.1 y herramientas de compilación para Windows x64, desde la raíz del repositorio:
+## Diferencias con la edición Python
+
+Se mantiene [1.4.5](https://github.com/Mito0504/scanstudio-v39/releases/tag/v1.4.5) como versión estable. La beta respeta el ancho del controlador y divide las capturas en zonas. No modifica la biblioteca de Epson para realizar una sola pasada a 4800 ppp. El máximo seleccionable es 4800 ppp. La unión emplea correlación multiescala en lugar de SIFT y ECC. Difieren la vista durante la transferencia, la gestión de colas y el procesamiento automático de carpetas. Los formatos especializados como JPEG 2000, JXL y HEIC quedan fuera de esta beta.
+
+## Compilación y pruebas
+
+Con Rust 1.91.1 y herramientas de compilación de Windows x64, desde la raíz del repositorio, use una carpeta nueva para la prueba.
 
 ```powershell
 cargo test --locked
-cargo build --locked --release
+cargo build --release --locked
 Copy-Item target\release\scanstudio.exe ScanStudio.exe
 Start-Process .\ScanStudio.exe -ArgumentList '--self-test prueba-nueva' -Wait
 Get-Content prueba-nueva\OK.txt
 ```
 
-La carpeta de prueba debe ser nueva. La prueba genera dos fotografías simuladas, recupera la biblioteca, convierte a JPEG y TIFF y verifica el número de páginas del PDF, el texto seleccionable y la equivalencia del TIFF G4. Para compilación cruzada en Linux use MinGW-w64, `rustup target add x86_64-pc-windows-gnu` y `cargo build --locked --release --target x86_64-pc-windows-gnu`. El archivo queda en `target/x86_64-pc-windows-gnu/release/scanstudio.exe`.
+Para compilación cruzada en Linux instale MinGW-w64, ejecute `rustup target add x86_64-pc-windows-gnu` y luego `cargo build --locked --release --target x86_64-pc-windows-gnu`. El ejecutable queda en `target/x86_64-pc-windows-gnu/release/scanstudio.exe`.
 
-## Verificación de esta compilación
+Las pruebas de Rust comprueban captura simulada, filas interrumpidas, recuperación de zonas, precisión de 16 bits, geometría, biblioteca, OCR, exportaciones y PDF. En Windows real falta validar el V39 II físico, las funciones WinRT y la integración con OCRmyPDF.
 
-Pasaron 22 pruebas de Rust en Linux. En Wine se comprobó que el ejecutable x64 abre la biblioteca de la versión preliminar anterior y que recibe datos de una fuente TWAIN simulada en bloques con relleno. La imagen recuperada de la biblioteca tenía 16 bits por canal. El PDF de prueba se verificó con Poppler. La captura, el OCR y la importación de PDF en Windows con el controlador físico siguen pendientes de validación.
+### Resultados de esta beta
+
+Pasaron 30 pruebas en Linux y Clippy para Linux y Windows x64 con las advertencias tratadas como errores. En Wine se ejecutaron el autodiagnóstico, la interfaz y el recorte por arrastre. Las fuentes simuladas de Epson directo y TWAIN entregaron datos de 8 y 16 bits respectivamente, verificados byte por byte. PaddleOCR recuperó dos líneas en español con tildes y YuNet detectó un rostro de prueba. Poppler abrió y renderizó un PDF de una página generado por franjas a partir de una captura simulada de 14 173 × 11 811 píxeles. Estas pruebas no miden el rendimiento del escáner físico.

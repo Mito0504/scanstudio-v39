@@ -393,3 +393,32 @@ pub fn faces(im: &Img) -> Result<Vec<Face>> {
     }
     Ok(faces)
 }
+
+/// Evita girar por una sola palabra o cuando dos lecturas son parecidas.
+pub fn orientation(im: &Img) -> Result<u16> {
+    let mut sample = im.thumbnail(1600, 1600);
+    let mut scores = [(0f32, 0u16); 4];
+    for (i, score) in scores.iter_mut().enumerate() {
+        if i != 0 {
+            sample = sample.rotate90();
+        }
+        let reading = paddle(&sample)?;
+        let value = reading
+            .iter()
+            .map(|w| {
+                let n = w.value.chars().filter(|c| c.is_alphabetic()).count();
+                if n < 2 {
+                    return 0.;
+                }
+                n as f32 * ((w.confidence - 60.) / 40.).clamp(0., 1.).powi(2)
+            })
+            .sum();
+        *score = (value, i as u16 * 90);
+    }
+    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ensure!(
+        scores[0].0 >= 6. && scores[0].0 > scores[1].0 * 1.25,
+        "No hay suficiente texto para confirmar la orientación"
+    );
+    Ok(scores[0].1)
+}

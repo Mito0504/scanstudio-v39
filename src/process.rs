@@ -232,6 +232,9 @@ pub fn apply(mut im: Img, a: Adjust, reference: Option<Bounds>) -> Img {
     let deep = im.color().bits_per_pixel() / im.color().channel_count() as u16 > 8;
     let angle = a.angle + if a.deskew { skew(&im) } else { 0. };
     im = rotate(im, angle);
+    if a.dewarp {
+        im = crate::book::flatten(im);
+    }
     if a.descreen || a.noise {
         im = im.blur(if a.noise { 1.1 } else { 0.75 });
     }
