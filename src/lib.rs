@@ -10,3 +10,4 @@ pub mod scan;
 pub mod transfer;
 #[cfg(windows)]
 pub mod twain;
+pub mod vision;

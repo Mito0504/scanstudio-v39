@@ -27,6 +27,8 @@ pub struct Page {
     pub words: Vec<crate::ocr::Word>,
     #[serde(default)]
     pub engines: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<crate::vision::Face>,
     pub versions: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -123,6 +125,7 @@ impl Page {
         self.text.clear();
         self.words.clear();
         self.engines.clear();
+        self.faces.clear();
         Ok(())
     }
     pub fn read(&self, root: &Path) -> Result<Img> {
@@ -134,6 +137,7 @@ impl Page {
             self.text.clear();
             self.words.clear();
             self.engines.clear();
+            self.faces.clear();
         }
     }
     pub fn description(&self) -> String {

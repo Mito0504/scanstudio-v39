@@ -286,6 +286,9 @@ pub fn recognize(
             );
         }
     }
+    if engine == 3 || engine == 4 {
+        collect("PaddleOCR v5".into(), crate::vision::paddle(im));
+    }
     ensure!(!results.is_empty(), "{}", errors.join(" · "));
     Ok((crate::ocr::combine(results)?, names.join(" + ")))
 }

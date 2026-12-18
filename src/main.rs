@@ -60,6 +60,29 @@ fn self_test(dir: &std::path::Path) -> Result<()> {
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next();
+    if matches!(
+        cmd.as_deref().and_then(|v| v.to_str()),
+        Some("--paddle" | "--faces")
+    ) {
+        let input = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Indique una imagen"))?;
+        let path = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Indique la ruta de salida"))?;
+        let im = files::read(std::path::Path::new(&input))?;
+        let text = if cmd.as_deref() == Some(std::ffi::OsStr::new("--paddle")) {
+            scanstudio::ocr::text(&scanstudio::vision::paddle(&im)?)
+        } else {
+            let faces = scanstudio::vision::faces(&im)?;
+            serde_json::to_string(&faces.iter().map(|face| face.rect).collect::<Vec<_>>())?
+        };
+        return files::atomic(std::path::Path::new(&path), false, |out| {
+            use std::io::Write;
+            out.write_all(text.as_bytes())?;
+            Ok(())
+        });
+    }
     #[cfg(windows)]
     if cmd.as_deref() == Some(std::ffi::OsStr::new("--twain")) {
         return scanstudio::twain::worker(

@@ -656,6 +656,90 @@ impl App {
             })
         }
     }
+    fn people(&mut self, ui: &mut Ui) {
+        ui.heading("Personas");
+        ui.small("El análisis es local. Las ubicaciones y los vectores faciales se guardan en la biblioteca. Verifique las sugerencias antes de aceptarlas.");
+        for (label, all) in [("Analizar esta página", false), ("Analizar lote", true)] {
+            if button(ui, label) {
+                self.task("Buscando rostros", move |lib, root, i| {
+                    for (n, p) in lib.pages.iter_mut().enumerate() {
+                        if (all || n == *i) && p.faces.is_empty() {
+                            p.faces = scanstudio::vision::faces(&p.read(root)?)?;
+                        }
+                    }
+                    Ok(())
+                })
+            }
+        }
+        let i = self.index;
+        for j in 0..self.lib.pages[i].faces.len() {
+            let selected = &self.lib.pages[i].faces[j];
+            let mut matches: Vec<_> = self
+                .lib
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| *n != i)
+                .flat_map(|(n, p)| {
+                    p.faces
+                        .iter()
+                        .map(move |f| (n, selected.similarity(f), f.name.clone()))
+                })
+                .filter(|m| m.1 >= 0.45)
+                .collect();
+            matches.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ui.separator();
+            ui.label(format!("Rostro {}", j + 1));
+            let name = &mut self.lib.pages[i].faces[j].name;
+            ui.add(TextEdit::singleline(name).hint_text("Nombre local"));
+            if name.is_empty()
+                && let Some((_, _, suggestion)) = matches.iter().find(|m| !m.2.is_empty())
+                && ui.button(format!("¿Es {suggestion}?")).clicked()
+            {
+                *name = suggestion.clone();
+            }
+            if !matches.is_empty() {
+                ui.small("Posibles coincidencias");
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (n, _, _) in matches.iter().take(10) {
+                    if ui.link(format!("Pág. {}", n + 1)).clicked() {
+                        self.index = *n;
+                        self.task("Abriendo página", |_, _, _| Ok(()));
+                    }
+                }
+            });
+        }
+        if !self.lib.pages[i].faces.is_empty() && ui.button("Copiar nombres a metadatos").clicked()
+        {
+            let p = &mut self.lib.pages[i];
+            let mut names = p
+                .field("people")
+                .split([',', ';'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            for f in &p.faces {
+                let name = f.name.trim().to_string();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            p.meta.insert("people".into(), names.join(", "));
+        }
+        if ui.button("Borrar análisis del lote").clicked()
+            && confirm(
+                "¿Eliminar vectores y nombres locales? Los datos ya copiados a metadatos se conservan.",
+            )
+        {
+            self.task("Borrando análisis", |lib, _, _| {
+                for p in &mut lib.pages {
+                    p.faces.clear();
+                }
+                Ok(())
+            })
+        }
+    }
     fn output_panel(&mut self, ui: &mut Ui) {
         ui.heading("Datos de archivo");
         let p = &mut self.lib.pages[self.index];
@@ -687,6 +771,7 @@ impl App {
                 (1, "Tesseract".into()),
                 (2, "Tesseract + inglés".into()),
                 (3, "Combinado".into()),
+                (4, "PaddleOCR latino".into()),
             ],
         );
         ui.horizontal(|ui| {
@@ -819,6 +904,10 @@ impl App {
                 if !query.is_empty()
                     && !p.description().to_lowercase().contains(&query)
                     && !p.text.to_lowercase().contains(&query)
+                    && !p
+                        .faces
+                        .iter()
+                        .any(|f| f.name.to_lowercase().contains(&query))
                 {
                     continue;
                 }
@@ -874,9 +963,9 @@ impl eframe::App for App {
                     ui.disable();
                 }
                 ui.heading("ScanStudio");
-                ui.small("V39 II   /   RUST α");
+                ui.small("V39 II   /   RUST β");
                 ui.separator();
-                for (n, label) in ["Capturar", "Editar", "Encuadre", "OCR y salida"]
+                for (n, label) in ["Capturar", "Editar", "Encuadre", "OCR y salida", "Personas"]
                     .into_iter()
                     .enumerate()
                 {
@@ -942,7 +1031,8 @@ impl eframe::App for App {
                     0 => self.capture_panel(ui),
                     1 => self.adjustments(ui),
                     2 => self.geometry(ui),
-                    _ => self.output_panel(ui),
+                    3 => self.output_panel(ui),
+                    _ => self.people(ui),
                 });
         });
         CentralPanel::default().show(ctx, |ui| {
@@ -993,6 +1083,28 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.add_space(((avail.x - size.x) * 0.5).max(0.));
                         let rect = ui.image((tex.id(), size)).rect;
+                        if self.tab == 4 {
+                            for (i, f) in self.lib.pages[self.index].faces.iter().enumerate() {
+                                let [x, y, w, h] = f.rect;
+                                let face = Rect::from_min_size(
+                                    rect.min + vec2(x * size.x, y * size.y),
+                                    vec2(w * size.x, h * size.y),
+                                );
+                                ui.painter().rect_stroke(
+                                    face,
+                                    3.,
+                                    Stroke::new(2., Color32::LIGHT_GREEN),
+                                    StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    face.min,
+                                    Align2::LEFT_TOP,
+                                    format!("{} {}", i + 1, f.name),
+                                    FontId::proportional(17.),
+                                    Color32::LIGHT_GREEN,
+                                );
+                            }
+                        }
                         if self.tab == 2 {
                             let [x, y, w, h] = self.crop;
                             let sx = size.x / self.dim.0 as f32;
