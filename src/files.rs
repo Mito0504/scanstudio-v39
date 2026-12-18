@@ -30,6 +30,8 @@ pub struct Page {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub faces: Vec<crate::vision::Face>,
     pub versions: Vec<String>,
+    #[serde(default)]
+    pub pending: Option<crate::capture::Job>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -41,6 +43,8 @@ pub struct Library {
     pub reference: Option<Bounds>,
     pub dark: bool,
     pub twain: bool,
+    pub direct: bool,
+    pub fast: bool,
     pub deep: bool,
 }
 pub fn atomic(
@@ -126,6 +130,7 @@ impl Page {
         self.words.clear();
         self.engines.clear();
         self.faces.clear();
+        self.pending = None;
         Ok(())
     }
     pub fn read(&self, root: &Path) -> Result<Img> {
@@ -138,6 +143,7 @@ impl Page {
             self.words.clear();
             self.engines.clear();
             self.faces.clear();
+            self.pending = None;
         }
     }
     pub fn description(&self) -> String {

@@ -18,12 +18,12 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-pub fn capture(req: Request, deep: bool) -> Result<(image::DynamicImage, bool)> {
+pub fn capture(req: Request, deep: bool, direct: bool) -> Result<(image::DynamicImage, bool)> {
     let plan = Plan::new(req, deep)?;
     let mut raw = tempfile::tempfile()?;
     let mut log = tempfile::tempfile()?;
     let mut process = Command::new(std::env::current_exe()?)
-        .arg("--twain")
+        .arg(if direct { "--epson" } else { "--twain" })
         .arg(serde_json::to_string(&(req, deep))?)
         .stdout(raw.try_clone()?)
         .stderr(log.try_clone()?)
@@ -38,7 +38,15 @@ pub fn capture(req: Request, deep: bool) -> Result<(image::DynamicImage, bool)> 
             last = size;
             since = Instant::now();
         }
-        if since.elapsed() > Duration::from_secs(180) {
+        if since.elapsed()
+            > Duration::from_secs(
+                180 + if last == 0 {
+                    (plan.area[1] * plan.dpi as f32 * 0.03 / 25.4) as u64
+                } else {
+                    0
+                },
+            )
+        {
             process.kill()?;
             process.wait()?;
             break false;
@@ -51,7 +59,7 @@ pub fn capture(req: Request, deep: bool) -> Result<(image::DynamicImage, bool)> 
     let _ = log.take(4096).read_to_string(&mut message);
     let (im, partial) = recover(raw, plan, req.mode == Mode::Binario).with_context(|| {
         if message.trim().is_empty() {
-            "TWAIN se interrumpió o dejó de responder".to_owned()
+            "El controlador se interrumpió o dejó de responder".to_owned()
         } else {
             message
         }

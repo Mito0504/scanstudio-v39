@@ -297,18 +297,12 @@ impl App {
             },
             move |lib, root, i| {
                 let r = lib.request;
-                let (im,partial)=if sim {
-                    let im=r.simulate()?;
-                    (if lib.twain&&lib.deep&&r.mode!=Mode::Binario{DynamicImage::ImageRgb16(im.into_rgb16())}else{im},false)
-                } else if lib.twain {
-                    scanstudio::twain::capture(r,lib.deep)?
-                }else{
-                    let _apt=platform::Apartment::new()?;
-                    (platform::capture(r)?,false)
-                };
+                let job=scanstudio::capture::Job::new(lib,sim);
+                let (im,partial)=job.run()?;
                 *i = lib.pages.len();
                 if partial{
                     lib.add(root,&im,format!("INCOMPLETO · {} filas",im.height()),r.dpi)?;
+                    if !job.fast{lib.pages[*i].pending=Some(job);}
                     anyhow::bail!("La transferencia se interrumpió. Se conservaron las filas completas. Revise el escáner antes de volver a capturar.");
                 }
                 let name = if sim { "Simulación" } else { "Escaneo" };
@@ -405,10 +399,53 @@ impl App {
     fn capture_panel(&mut self, ui: &mut Ui) {
         ui.heading("Captura");
         ui.label("Epson Perfection V39 II");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.lib.twain, false, "Windows WIA");
-            ui.selectable_value(&mut self.lib.twain, true, "TWAIN x64");
-        });
+        let mut driver = if self.lib.direct {
+            2
+        } else if self.lib.twain {
+            1
+        } else {
+            0
+        };
+        select(
+            ui,
+            "driver",
+            &mut driver,
+            [
+                (0, "Windows WIA".into()),
+                (1, "TWAIN x64".into()),
+                (2, "Epson directo 6.7.92".into()),
+            ],
+        );
+        self.lib.direct = driver == 2;
+        self.lib.twain = driver == 1;
+        if self
+            .lib
+            .pages
+            .get(self.index)
+            .is_some_and(|p| p.pending.is_some())
+            && button(ui, "Continuar toma incompleta")
+            && confirm("¿Sigue el original en la misma posición?")
+        {
+            self.task("Continuando escaneo", |lib, root, i| {
+                let p = &mut lib.pages[*i];
+                let job = p.pending.context("Sin toma pendiente")?;
+                let (im, partial) = job.resume(p.read(root)?)?;
+                p.edit(root, &im)?;
+                p.title = format!(
+                    "{} · {} filas",
+                    if partial {
+                        "INCOMPLETO"
+                    } else {
+                        "Escaneo recuperado"
+                    },
+                    im.height()
+                );
+                if partial {
+                    p.pending = Some(job);
+                }
+                Ok(())
+            });
+        }
         ComboBox::from_id_salt("profile")
             .width(ui.available_width())
             .selected_text("Cargar perfil…")
@@ -425,6 +462,8 @@ impl App {
                         self.lib.deep = matches!(n, 5 | 6 | 9);
                         if self.lib.deep {
                             self.lib.twain = true;
+                            self.lib.direct = false;
+                            self.lib.fast = false;
                         }
                         self.show_live = true;
                     }
@@ -473,18 +512,17 @@ impl App {
                 });
             }
         }
-        if self.lib.twain && r.mode != Mode::Binario {
+        if r.mode == Mode::Color && r.dpi >= 600 {
+            ui.checkbox(&mut self.lib.fast, "Color rápido · dos pasadas");
+        }
+        if self.lib.twain
+            && r.mode != Mode::Binario
+            && !(self.lib.fast && r.mode == Mode::Color && r.dpi >= 600)
+        {
             ui.checkbox(&mut self.lib.deep, "16 bits por canal (RGB de 48 bits)");
         }
         ui.checkbox(&mut self.sim, "Usar simulador");
-        let estimate = r.estimate().and_then(|(bytes, t)| {
-            if self.lib.twain {
-                let plan = scanstudio::transfer::Plan::new(*r, self.lib.deep)?;
-                Ok((bytes * (plan.bits / 8) as u64, t))
-            } else {
-                Ok((bytes, t))
-            }
-        });
+        let estimate = scanstudio::capture::Job::new(&self.lib, self.sim).estimate();
         match estimate {
             Ok((bytes, t)) => {
                 ui.small(format!(

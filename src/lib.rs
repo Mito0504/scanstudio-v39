@@ -1,5 +1,8 @@
 pub mod archive;
 mod bilevel;
+pub mod capture;
+#[cfg(windows)]
+pub mod epson;
 pub mod files;
 pub mod mosaic;
 pub mod ocr;

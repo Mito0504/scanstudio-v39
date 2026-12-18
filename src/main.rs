@@ -60,6 +60,12 @@ fn self_test(dir: &std::path::Path) -> Result<()> {
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next();
+    #[cfg(windows)]
+    if cmd.as_deref() == Some(std::ffi::OsStr::new("--epson")) {
+        return scanstudio::epson::worker(
+            &args.next().context("Falta solicitud")?.to_string_lossy(),
+        );
+    }
     if matches!(
         cmd.as_deref().and_then(|v| v.to_str()),
         Some("--paddle" | "--faces")

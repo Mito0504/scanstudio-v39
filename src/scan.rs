@@ -36,7 +36,7 @@ pub const PROFILES: [(&str, u32, Mode, Area); 10] = [
     ("Varias fotos", 600, Mode::Color, Area::Varias),
     ("Ampliación", 2400, Mode::Color, Area::Seleccion),
 ];
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Clone, Copy, Serialize, Deserialize)]
 pub struct Request {
     pub dpi: u32,
     pub mode: Mode,
