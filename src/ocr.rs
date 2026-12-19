@@ -141,15 +141,26 @@ pub fn hex(value: &str) -> String {
 }
 pub fn layer(words: &[Word], w: f32, h: f32) -> String {
     let mut out = String::from("BT /F 1 Tf 3 Tr\n");
-    for word in words {
+    for (index, word) in words.iter().enumerate() {
         let [x, y, ww, hh] = word.rect;
         let size = hh * h;
-        let sx = ww * w / (word.value.chars().count().max(1) as f32 * 0.52);
+        // Escribir un espacio explícito cuando dos palabras pertenecen a la
+        // misma línea. Los lectores PDF pueden unir cajas de texto contiguas.
+        let next = words.get(index + 1).filter(|n| n.line == word.line);
+        let mut value = word.value.clone();
+        let mut width = ww;
+        if let Some(n) = next {
+            value.push(' ');
+            if n.rect[0] > x {
+                width = (n.rect[0] - x).min(ww + hh * 0.35);
+            }
+        }
+        let sx = width * w / (value.chars().count().max(1) as f32 * 0.54);
         let px = x * w;
         let py = (1. - y - 0.84 * hh) * h;
         out += &format!(
             "{sx:.4} 0 0 {size:.4} {px:.4} {py:.4} Tm <{}> Tj\n",
-            hex(&word.value)
+            hex(&value)
         );
     }
     out += "ET\n";
@@ -275,4 +286,22 @@ fn faint_text() {
     let mut g = image::GrayImage::from_vec(3, 1, vec![228, 230, 229]).unwrap();
     stretch(&mut g);
     assert_eq!(g.as_raw(), &[228, 230, 229]);
+}
+
+#[test]
+fn pdf_preserves_spaces() {
+    let word = |s: &str, x, line| Word {
+        value: s.into(),
+        line,
+        confidence: 99.,
+        rect: [x, 0., 0.4, 0.1],
+    };
+    let words = [
+        word("número", 0., 1),
+        word("tres", 0.4, 1),
+        word("fin", 0., 2),
+    ];
+    let ops = layer(&words, 300., 200.);
+    assert!(ops.contains(&format!("<{}>", hex("número "))));
+    assert!(ops.contains(&format!("<{}>", hex("tres"))));
 }

@@ -1225,7 +1225,38 @@ impl eframe::App for App {
                     ui.disable();
                 }
                 ui.heading("ScanStudio");
-                ui.small("V39 II   /   RUST β");
+                ui.menu_button("V39 II · Rust", |ui| {
+                    ui.strong(concat!("ScanStudio ", env!("CARGO_PKG_VERSION")));
+                    ui.label("OCR y búsqueda de rostros con RTen");
+                    ui.hyperlink_to(
+                        "Código fuente y guía",
+                        concat!(
+                            "https://github.com/Mito0504/scanstudio-v39/tree/v",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                    );
+                    ui.collapsing("Licencias", |ui| {
+                        ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                            ui.set_max_width(400.);
+                            for (name, body) in [
+                                ("ScanStudio", include_str!("../LICENSE")),
+                                (
+                                    "YuNet",
+                                    include_str!("../assets/ai/face_detection_yunet.license"),
+                                ),
+                                (
+                                    "SFace",
+                                    include_str!("../assets/ai/face_recognition_sface.license"),
+                                ),
+                                ("PaddleOCR", include_str!("../assets/ai/PaddleOCR.license")),
+                                ("sRGB", include_str!("../assets/sRGB-license.txt")),
+                            ] {
+                                ui.strong(name);
+                                ui.label(body);
+                            }
+                        });
+                    });
+                });
                 ui.separator();
                 for (n, label) in ["Capturar", "Editar", "Encuadre", "OCR y salida", "Personas"]
                     .into_iter()

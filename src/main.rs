@@ -51,9 +51,36 @@ fn self_test(dir: &std::path::Path) -> Result<()> {
         doc.extract_text(&[1])?.contains("Álbum"),
         "Texto PDF incorrecto"
     );
+    let sample = image::load_from_memory(include_bytes!("../tests/fixtures/lectura.png"))?;
+    let mut fixture = files::Page {
+        title: "Lectura".into(),
+        dpi: 300,
+        ..Default::default()
+    };
+    fixture.edit(dir, &sample)?;
+    fixture.text = "Corrección manual".into();
+    let path = dir.join("ocr.pdf");
+    files::pdf_with_ocr(
+        dir,
+        std::slice::from_ref(&fixture),
+        &path,
+        94,
+        false,
+        Some(scanstudio::ocr::Engine::Latin),
+    )?;
+    let text = lopdf::Document::load(path)?.extract_text(&[1])?;
+    let compact: String = text.split_whitespace().collect();
+    ensure!(
+        compact.contains("ArchivodeMéxico2026") && compact.contains("Páginanúmerotres"),
+        "No se conservó el texto reconocido · {text}"
+    );
+    ensure!(
+        fixture.text == "Corrección manual",
+        "La exportación modificó la biblioteca"
+    );
     std::fs::write(
         dir.join("OK.txt"),
-        "ScanStudio 2 · 2 fotos, JPEG, TIFF, PDF, G4 y texto",
+        "ScanStudio 2 · 2 fotos, JPEG, TIFF, PDF, G4 y OCR local con tildes",
     )?;
     Ok(())
 }
