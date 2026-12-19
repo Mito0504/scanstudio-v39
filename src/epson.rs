@@ -1,4 +1,4 @@
-//! Interfaz ESC/I de Epson Scan 2 (ABI x64 6.7.92, como en epson_worker.py).
+//! Interfaz ESC/I de Epson Scan 2 (ABI x64 6.7.92).
 //! Sólo se carga en el proceso de captura. No se altera el controlador.
 use crate::transfer::{Plan, Rows};
 use anyhow::{Context, Result, bail, ensure};

@@ -188,6 +188,12 @@ pub fn import_gif(path: &Path, mut add: impl FnMut(Img, u32) -> Result<()>) -> R
     ensure!(n > 0, "El GIF no contiene imágenes");
     Ok(())
 }
+pub fn supported(path: &Path) -> bool {
+    matches!(
+        ext(path).as_str(),
+        "jpg" | "jpeg" | "bmp" | "gif" | "png" | "tif" | "tiff" | "webp" | "pdf"
+    )
+}
 pub fn folder(path: &Path, recursive: bool, library: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let library = fs::canonicalize(library)?;
@@ -208,12 +214,7 @@ pub fn folder(path: &Path, recursive: bool, library: &Path) -> Result<Vec<PathBu
                 && ext(&child) != "scanstudio"
             {
                 pending.push(child);
-            } else if kind.is_file()
-                && matches!(
-                    ext(&child).as_str(),
-                    "jpg" | "jpeg" | "bmp" | "gif" | "png" | "tif" | "tiff" | "webp" | "pdf"
-                )
-            {
+            } else if kind.is_file() && supported(&child) {
                 paths.push(child);
             }
         }

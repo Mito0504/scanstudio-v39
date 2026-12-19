@@ -5,6 +5,7 @@ pub mod capture;
 #[cfg(windows)]
 pub mod epson;
 pub mod files;
+pub mod inbox;
 pub mod large;
 pub mod mosaic;
 pub mod ocr;

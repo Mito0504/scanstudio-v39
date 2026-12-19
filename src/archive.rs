@@ -1,4 +1,4 @@
-//! Datos de archivo e importación no destructiva de series Python.
+//! Datos de archivo e importación no destructiva de series de ScanStudio 1.x.
 use crate::files::{self, Library, Page};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;

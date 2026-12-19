@@ -1,9 +1,5 @@
-__pycache__/
-*.pyc
-build/
-dist/
-build.log
-*.spec
-*.dll
-.claude/
+/dist/
 /target/
+*.dll
+*.exe
+.claude/

@@ -63,6 +63,7 @@ pub fn run() -> Result<()> {
                 horizontal: false,
                 reread_pdf: false,
                 recursive: false,
+                inbox: None,
                 tab: 0,
                 quality: 93,
                 sim: false,
@@ -105,6 +106,7 @@ struct App {
     horizontal: bool,
     reread_pdf: bool,
     recursive: bool,
+    inbox: Option<scanstudio::inbox::Inbox>,
     tab: usize,
     quality: u8,
     sim: bool,
@@ -673,7 +675,7 @@ impl App {
         if button(ui, "Abrir archivos…") {
             self.open()
         }
-        if ui.button("Importar serie de Python…").clicked() {
+        if ui.button("Importar serie de ScanStudio 1.x…").clicked() {
             let mut dialog = FileDialog::new().add_filter("serie.json", &["json"]);
             if let Some(base) = std::env::var_os("LOCALAPPDATA") {
                 let dir = PathBuf::from(base)
@@ -695,6 +697,32 @@ impl App {
         ui.checkbox(&mut self.recursive, "Incluir subcarpetas");
         if button(ui, "Importar carpeta…") {
             self.folder()
+        }
+        ui.separator();
+        ui.label("Carpeta de entrada");
+        if let Some(inbox) = &self.inbox {
+            ui.label(inbox.path.display().to_string());
+            if ui.button("Dejar de vigilar").clicked() {
+                self.inbox = None;
+            }
+        } else {
+            ui.small("Importa los archivos nuevos o modificados durante esta sesión. No incluye subcarpetas.");
+            if button(ui, "Vigilar carpeta…")
+                && let Some(dir) = FileDialog::new().pick_folder()
+            {
+                match scanstudio::inbox::Inbox::start(dir, &self.root) {
+                    Ok(w) => {
+                        self.inbox = Some(w);
+                        self.status = "Vigilando la carpeta de entrada".into();
+                        self.error = false;
+                        ui.ctx().request_repaint();
+                    }
+                    Err(e) => {
+                        self.error = true;
+                        self.status = e.to_string();
+                    }
+                }
+            }
         }
     }
     fn adjustments(&mut self, ui: &mut Ui) {
@@ -1143,6 +1171,22 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &e::Context, _: &mut eframe::Frame) {
         self.poll(ctx);
+        if let Some(inbox) = &self.inbox {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            if self.job.is_none()
+                && !ctx.input(|i| i.viewport().close_requested() || !i.raw.dropped_files.is_empty())
+            {
+                match inbox.next_file() {
+                    Ok(Some(file)) => self.import(vec![file]),
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.inbox = None;
+                        self.error = true;
+                        self.status = format!("Carpeta de entrada · {e}");
+                    }
+                }
+            }
+        }
         let busy = self.job.is_some();
         let has = !self.lib.pages.is_empty();
         if !has {
