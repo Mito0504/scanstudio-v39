@@ -2,82 +2,32 @@
 use crate::ocr::Word;
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage as Img, RgbImage, imageops::FilterType};
-use ort::{session::Session, value::Tensor};
+use rten::Model;
+use rten_tensor::{NdTensor, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
-fn runtime() -> Result<()> {
-    static READY: OnceLock<Result<(), String>> = OnceLock::new();
-    let result = READY.get_or_init(|| {
-        std::panic::catch_unwind(init)
-            .unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "ONNX Runtime no se pudo cargar. Verifique Visual C++ 2015–2022 x64."
-                ))
+// Cada modelo se carga una vez en el proceso, sin extraer DLL ni ficheros temporales.
+macro_rules! model {
+    ($file:literal) => {{
+        static INSTANCE: OnceLock<Result<Model, String>> = OnceLock::new();
+        INSTANCE
+            .get_or_init(|| {
+                Model::load_static_slice(include_bytes!(concat!("../assets/ai/", $file)))
+                    .map_err(|err| format!("{}: {err}", $file))
             })
-            .map_err(|e| format!("{e:#}"))
-    });
-    result.as_ref().map_err(|s| anyhow::anyhow!("{s}")).copied()
+            .as_ref()
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?
+    }};
 }
-fn init() -> Result<()> {
-    #[cfg(windows)]
-    let path = {
-        use sha2::{Digest, Sha256};
-        use std::{fs, io::Write};
-        let data = include_bytes!("../assets/ai/onnxruntime.bin");
-        let hash = Sha256::digest(data);
-        let dir = std::path::PathBuf::from(
-            std::env::var_os("LOCALAPPDATA").context("Falta LOCALAPPDATA")?,
-        )
-        .join("ScanStudio-Rust")
-        .join(format!("ort-{hash:x}"));
-        fs::create_dir_all(&dir)?;
-        let path = dir.join("onnxruntime.dll");
-        for (name, notice) in [
-            ("LICENSE", include_str!("../assets/ai/LICENSE")),
-            (
-                "ThirdPartyNotices.txt",
-                include_str!("../assets/ai/ThirdPartyNotices.txt"),
-            ),
-            (
-                "YuNet.txt",
-                include_str!("../assets/ai/face_detection_yunet.license"),
-            ),
-            (
-                "SFace.txt",
-                include_str!("../assets/ai/face_recognition_sface.license"),
-            ),
-            (
-                "PaddleOCR.txt",
-                include_str!("../assets/ai/PaddleOCR.license"),
-            ),
-        ] {
-            let dest = dir.join(name);
-            if !dest.exists() {
-                let _ = crate::files::atomic(&dest, false, |f| Ok(f.write_all(notice.as_bytes())?));
-            }
-        }
-        if !path.try_exists()? {
-            crate::files::atomic(&path, false, |f| Ok(f.write_all(data)?))?;
-        }
-        ensure!(
-            Sha256::digest(fs::read(&path)?) == hash,
-            "Verificación de ONNX Runtime fallida"
-        );
-        path.to_str().context("Ruta inválida")?.to_string()
-    };
-    #[cfg(not(windows))]
-    let path = std::env::var("ORT_DYLIB_PATH").context("Defina ORT_DYLIB_PATH")?;
-    ort::init_from(path).with_name("ScanStudio").commit()?;
-    Ok(())
+fn run(model: &Model, data: NdTensor<f32, 4>) -> Result<(Vec<usize>, Vec<f32>)> {
+    let tensor = model
+        .run_one(data.into(), None)?
+        .into_tensor::<f32>()
+        .context("Se esperaba una salida de punto flotante")?;
+    Ok((tensor.shape().to_vec(), tensor.into_data()))
 }
-fn model(bytes: &[u8]) -> Result<Session> {
-    runtime()?;
-    Ok(Session::builder()?
-        .with_intra_threads(2)?
-        .commit_from_memory(bytes)?)
-}
-fn input(img: &RgbImage, bgr: bool, norm: impl Fn(usize, f32) -> f32) -> Result<Tensor<f32>> {
+fn input(img: &RgbImage, bgr: bool, norm: impl Fn(usize, f32) -> f32) -> NdTensor<f32, 4> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let mut data = vec![0f32; w * h * 3];
     for (i, p) in img.pixels().enumerate() {
@@ -85,7 +35,7 @@ fn input(img: &RgbImage, bgr: bool, norm: impl Fn(usize, f32) -> f32) -> Result<
             data[i + w * h * c] = norm(c, p[if bgr { 2 - c } else { c }] as f32);
         }
     }
-    Ok(Tensor::from_array(([1, 3, h, w], data))?)
+    NdTensor::from_data([1, 3, h, w], data)
 }
 
 fn lines(mut data: Vec<bool>, w: usize, h: usize) -> Vec<[usize; 4]> {
@@ -144,13 +94,12 @@ fn lines(mut data: Vec<bool>, w: usize, h: usize) -> Vec<[usize; 4]> {
     rows
 }
 pub fn paddle(im: &Img) -> Result<Vec<Word>> {
-    let mut det = model(include_bytes!("../assets/ai/ch_PP-OCRv5_det_mobile.onnx"))?;
-    let mut rec = model(include_bytes!(
-        "../assets/ai/latin_PP-OCRv5_rec_mobile.onnx"
-    ))?;
+    let det = model!("ch_PP-OCRv5_det_mobile.onnx");
+    let rec = model!("latin_PP-OCRv5_rec_mobile.onnx");
     let dict = rec
-        .metadata()?
-        .custom("character")?
+        .metadata()
+        .fields()
+        .find_map(|(k, v)| (k == "character").then_some(v))
         .context("Sin diccionario latino")?;
     let alphabet: Vec<&str> = std::iter::once("")
         .chain(dict.lines())
@@ -162,9 +111,8 @@ pub fn paddle(im: &Img) -> Result<Vec<Word>> {
     let small = im.resize_exact(w, h, FilterType::Triangle).into_rgb8();
     let data = input(&small, true, |i, v| {
         (v / 255. - [0.485, 0.456, 0.406][i]) / [0.229, 0.224, 0.225][i]
-    })?;
-    let results = det.run(ort::inputs![data])?;
-    let (_, scores) = results[0].try_extract_tensor::<f32>()?;
+    });
+    let (_, scores) = run(det, data)?;
     ensure!(
         scores.len() == (w * h) as usize,
         "Mapa de detección inesperado"
@@ -199,11 +147,10 @@ pub fn paddle(im: &Img) -> Result<Vec<Word>> {
             .crop_imm(x0, y0, cw, ch)
             .resize_exact(cols, 48, FilterType::Triangle)
             .into_rgb8();
-        let tensor = input(&row, true, |_, v| v / 127.5 - 1.)?;
-        let logits = rec.run(ort::inputs![tensor])?;
-        let (shape, p) = logits[0].try_extract_tensor::<f32>()?;
+        let tensor = input(&row, true, |_, v| v / 127.5 - 1.);
+        let (shape, p) = run(rec, tensor)?;
         ensure!(
-            shape.last().copied() == Some(alphabet.len() as i64),
+            shape.last().copied() == Some(alphabet.len()),
             "Diccionario incompatible"
         );
         let steps = p.len() / alphabet.len();
@@ -319,12 +266,7 @@ fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     w * h / (a[2] * a[3] + b[2] * b[3] - w * h)
 }
 pub fn faces(im: &Img) -> Result<Vec<Face>> {
-    let mut det = model(include_bytes!(
-        "../scanstudio/models/face_detection_yunet_2023mar.onnx"
-    ))?;
-    let mut rec = model(include_bytes!(
-        "../scanstudio/models/face_recognition_sface_2021dec_int8.onnx"
-    ))?;
+    let det = model!("face_detection_yunet_2023mar.onnx");
     let src = im.resize(1600, 1600, FilterType::Triangle).into_rgb8();
     let small = image::imageops::thumbnail(
         &src,
@@ -334,15 +276,35 @@ pub fn faces(im: &Img) -> Result<Vec<Face>> {
     let mut frame = RgbImage::new(640, 640);
     image::imageops::replace(&mut frame, &small, 0, 0);
     let (w, h) = (small.width() as f32, small.height() as f32);
-    let tensor = input(&frame, true, |_, v| v)?;
-    let outputs = det.run(ort::inputs![tensor])?;
+    let tensor = input(&frame, true, |_, v| v);
+    let outputs = det.run(
+        vec![(det.input_ids()[0], tensor.into())],
+        det.output_ids(),
+        None,
+    )?;
     let mut candidates = vec![];
     for stride in [8, 16, 32] {
-        let key = |s: &str| format!("{s}_{stride}");
-        let cls = outputs[key("cls").as_str()].try_extract_tensor::<f32>()?.1;
-        let obj = outputs[key("obj").as_str()].try_extract_tensor::<f32>()?.1;
-        let bbox = outputs[key("bbox").as_str()].try_extract_tensor::<f32>()?.1;
-        let kps = outputs[key("kps").as_str()].try_extract_tensor::<f32>()?.1;
+        let cells = (640 / stride) * (640 / stride);
+        let channel = |name: &str, n: usize| -> Result<Vec<f32>> {
+            let id = det.node_id(&format!("{name}_{stride}"))?;
+            let index = det
+                .output_ids()
+                .iter()
+                .position(|o| *o == id)
+                .context("Salida de YuNet ausente")?;
+            let view = outputs[index]
+                .as_tensor_view::<f32>()
+                .context("Salida de YuNet inválida")?;
+            ensure!(
+                view.len() == n * cells,
+                "Tamaño de salida de YuNet inválido"
+            );
+            Ok(view.to_vec())
+        };
+        let cls = channel("cls", 1)?;
+        let obj = channel("obj", 1)?;
+        let bbox = channel("bbox", 4)?;
+        let kps = channel("kps", 10)?;
         for i in 0..cls.len() {
             let score = (cls[i] * obj[i]).sqrt();
             if score < 0.8 {
@@ -379,9 +341,9 @@ pub fn faces(im: &Img) -> Result<Vec<Face>> {
             continue;
         }
         let pixels = align(&src, kp)?;
-        let params = input(&pixels, false, |_, v| v)?;
-        let result = rec.run(ort::inputs![params])?;
-        let (_, raw) = result[0].try_extract_tensor::<f32>()?;
+        let params = input(&pixels, false, |_, v| v);
+        let rec = model!("face_recognition_sface_2021dec.onnx");
+        let (_, raw) = run(rec, params)?;
         let norm = raw.iter().map(|v| v * v).sum::<f32>().sqrt();
         if norm > 0. && raw.len() == 128 {
             faces.push(Face {

@@ -1,6 +1,6 @@
 [package]
 name="scanstudio"
-version="2.0.0-beta.1"
+version="2.0.0-beta.2"
 edition="2024"
 rust-version="1.91"
 
@@ -15,8 +15,8 @@ tiff="0.10"
 png="0.18"
 fax="0.2.7"
 encoding_rs="0.8"
-ort={version="=2.0.0-rc.10",default-features=false,features=["std","load-dynamic"]}
-sha2="0.10"
+rten={version="=0.24.0",default-features=false,features=["onnx_format"]}
+rten-tensor="=0.24.0"
 flate2="1"
 [target.'cfg(windows)'.dependencies]
 eframe={version="0.32",default-features=false,features=["glow","default_fonts"]}
