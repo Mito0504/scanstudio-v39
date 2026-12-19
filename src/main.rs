@@ -60,6 +60,38 @@ fn self_test(dir: &std::path::Path) -> Result<()> {
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next();
+    if cmd.as_deref() == Some(std::ffi::OsStr::new("--ocr-pdf")) {
+        let path = std::path::PathBuf::from(
+            args.next()
+                .ok_or_else(|| anyhow::anyhow!("Indique el PDF nuevo"))?,
+        );
+        ensure!(
+            files::ext(&path) == "pdf" && !path.try_exists()?,
+            "Indique un PDF nuevo"
+        );
+        let dir = tempfile::tempdir()?;
+        let mut pages = files::Library::default();
+        for input in args {
+            let src = std::path::Path::new(&input);
+            pages.add(
+                dir.path(),
+                &files::read(src)?,
+                src.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                300,
+            )?;
+        }
+        return files::pdf_with_ocr(
+            dir.path(),
+            &pages.pages,
+            &path,
+            94,
+            false,
+            Some(scanstudio::ocr::Engine::Latin),
+        );
+    }
     if cmd.as_deref() == Some(std::ffi::OsStr::new("--large-edit")) {
         let input = args
             .next()

@@ -12,7 +12,7 @@ pub struct Word {
 pub fn parse_tsv(tsv: &str, width: u32, height: u32) -> Result<Vec<Word>> {
     ensure!(
         width > 0 && height > 0 && tsv.starts_with("level\tpage_num\t"),
-        "Tesseract no generó TSV"
+        "Encabezado TSV inválido"
     );
     let mut words = vec![];
     let mut last = String::new();
@@ -181,4 +181,98 @@ mod tests {
         assert!(parse_tsv("level\tpage_num\t\n5\t1", 12, 12).is_err());
         Ok(())
     }
+}
+
+/// La exportación y la lectura manual usan los mismos motores. Una página sin
+/// texto es válida en un PDF, incluso si otras páginas sí contienen texto.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Engine {
+    Latin,
+    Enhanced,
+    Windows(&'static str),
+    Combined(&'static str),
+}
+impl Engine {
+    pub fn read(self, im: &image::DynamicImage) -> Result<(Vec<Word>, String)> {
+        let mut readings = vec![];
+        let mut names = vec![];
+        let mut failures = vec![];
+        let mut completed = false;
+        let mut collect = |name: &str, result: Result<Vec<Word>>| match result {
+            Ok(words) => {
+                completed = true;
+                if !words.is_empty() {
+                    readings.push(words);
+                    names.push(name.to_owned());
+                }
+            }
+            Err(err) => failures.push(format!("{name} · {err:#}")),
+        };
+        if !matches!(self, Self::Windows(_)) {
+            collect("PaddleOCR v5", crate::vision::paddle(im));
+        }
+        if self == Self::Enhanced {
+            let mut gray = if im.width().max(im.height()) > 3200 {
+                im.thumbnail(3200, 3200).into_luma8()
+            } else {
+                im.to_luma8()
+            };
+            stretch(&mut gray);
+            collect(
+                "Contraste",
+                crate::vision::paddle(&image::DynamicImage::ImageLuma8(gray)),
+            );
+        }
+        if let Self::Windows(code) | Self::Combined(code) = self {
+            #[cfg(windows)]
+            let result =
+                crate::platform::Apartment::new().and_then(|_apt| crate::platform::ocr(im, code));
+            #[cfg(not(windows))]
+            let result = Err(anyhow::anyhow!(
+                "OCR de Windows no disponible en este sistema"
+            ));
+            collect(&format!("Windows {code}"), result);
+        }
+        ensure!(completed, "{}", failures.join(" · "));
+        if readings.is_empty() {
+            return Ok((Vec::new(), String::new()));
+        }
+        Ok((combine(readings)?, names.join(" + ")))
+    }
+}
+
+// Estirar el rango entre los percentiles 1 y 99 para documentos desvaídos.
+// Mantener páginas uniformes intactas para evitar amplificar el ruido.
+fn stretch(gray: &mut image::GrayImage) {
+    let mut hist = [0usize; 256];
+    for &v in gray.iter() {
+        hist[v as usize] += 1;
+    }
+    let quantile = |rank: usize| {
+        let mut sum = 0;
+        hist.iter()
+            .position(|n| {
+                sum += n;
+                sum > rank
+            })
+            .unwrap_or(255) as u16
+    };
+    let low = quantile(gray.len() / 100);
+    let high = quantile(gray.len() * 99 / 100);
+    if high <= low + 8 {
+        return;
+    }
+    for v in gray.iter_mut() {
+        *v = ((u16::from(*v).clamp(low, high) - low) * 255 / (high - low)) as u8;
+    }
+}
+
+#[test]
+fn faint_text() {
+    let mut g = image::GrayImage::from_vec(3, 1, vec![177, 197, 217]).unwrap();
+    stretch(&mut g);
+    assert_eq!(g.as_raw(), &[0, 127, 255]);
+    let mut g = image::GrayImage::from_vec(3, 1, vec![228, 230, 229]).unwrap();
+    stretch(&mut g);
+    assert_eq!(g.as_raw(), &[228, 230, 229]);
 }

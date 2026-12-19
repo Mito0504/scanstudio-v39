@@ -385,6 +385,16 @@ pub fn export(path: &Path, im: &Img, p: &Page, quality: u8, replace: bool) -> Re
 }
 
 pub fn pdf(root: &Path, pages: &[Page], path: &Path, quality: u8, replace: bool) -> Result<()> {
+    pdf_with_ocr(root, pages, path, quality, replace, None)
+}
+pub fn pdf_with_ocr(
+    root: &Path,
+    pages: &[Page],
+    path: &Path,
+    quality: u8,
+    replace: bool,
+    reader: Option<crate::ocr::Engine>,
+) -> Result<()> {
     use lopdf::{Document, Object, Stream, dictionary};
     ensure!(!pages.is_empty(), "El lote está vacío");
     let mut doc = Document::with_version("1.5");
@@ -395,8 +405,18 @@ pub fn pdf(root: &Path, pages: &[Page], path: &Path, quality: u8, replace: bool)
         SRGB.to_vec(),
     ));
     let font=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"});
-    for p in pages {
+    for (index, p) in pages.iter().enumerate() {
         let im = p.read(root)?;
+        let fresh;
+        let (words, text) = if let Some(engine) = reader {
+            fresh = engine
+                .read(&im)
+                .with_context(|| format!("OCR en página {}", index + 1))?
+                .0;
+            (fresh.as_slice(), "")
+        } else {
+            (p.words.as_slice(), p.text.as_str())
+        };
         let mut attrs = dictionary! {"Type"=>"XObject","Subtype"=>"Image","Width"=>im.width(),"Height"=>im.height()};
         let data = if let Some(data) = crate::bilevel::encode(&im) {
             attrs.set("ColorSpace", "DeviceGray");
@@ -422,12 +442,12 @@ pub fn pdf(root: &Path, pages: &[Page], path: &Path, quality: u8, replace: bool)
         let scale = 72. / p.dpi as f32;
         let (w, h) = (scale * im.width() as f32, scale * im.height() as f32);
         let mut content = format!("q {w:.4} 0 0 {h:.4} 0 0 cm /Im Do Q\n");
-        if !p.words.is_empty() && p.text == crate::ocr::text(&p.words) {
-            content += &crate::ocr::layer(&p.words, w, h);
-        } else if !p.text.is_empty() {
-            let step = h / (p.text.lines().count() + 1) as f32;
+        if !words.is_empty() && (reader.is_some() || text == crate::ocr::text(words)) {
+            content += &crate::ocr::layer(words, w, h);
+        } else if !text.is_empty() {
+            let step = h / (text.lines().count() + 1) as f32;
             content += &format!("BT /F {:.3} Tf 3 Tr 0 {h:.3} Td\n", step.min(10.));
-            for line in p.text.lines() {
+            for line in text.lines() {
                 let hex = crate::ocr::hex(line);
                 content += &format!("0 -{step:.4} Td <{hex}> Tj\n");
             }

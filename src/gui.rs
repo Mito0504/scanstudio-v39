@@ -61,14 +61,14 @@ pub fn run() -> Result<()> {
                 crop: [0; 4],
                 spine: 50,
                 horizontal: false,
-                external_ocr: false,
+                reread_pdf: false,
                 recursive: false,
                 tab: 0,
                 quality: 93,
                 sim: false,
                 search: String::new(),
                 lang: 0,
-                engine: 3,
+                engine: 0,
                 vertical: false,
                 overlap: 0,
                 align: false,
@@ -103,7 +103,7 @@ struct App {
     crop: [u32; 4],
     spine: u32,
     horizontal: bool,
-    external_ocr: bool,
+    reread_pdf: bool,
     recursive: bool,
     tab: usize,
     quality: u8,
@@ -120,12 +120,13 @@ struct App {
     error: bool,
 }
 const FORMATS: [&str; 5] = ["png", "jpg", "tiff", "webp", "txt"];
-const LANGS: [(&str, &str, &str); 5] = [
-    ("Español", "es", "spa"),
-    ("Inglés", "en", "eng"),
-    ("Francés", "fr", "fra"),
-    ("Alemán", "de", "deu"),
-    ("Español antiguo", "", "spa_old"),
+const LANGS: [(&str, &str); 6] = [
+    ("Español", "es"),
+    ("Inglés", "en"),
+    ("Francés", "fr"),
+    ("Alemán", "de"),
+    ("Portugués", "pt"),
+    ("Italiano", "it"),
 ];
 fn button(ui: &mut Ui, text: &str) -> bool {
     ui.add_sized(
@@ -165,6 +166,15 @@ fn confirm(title: &str) -> bool {
         == rfd::MessageDialogResult::Yes
 }
 impl App {
+    fn reader(&self) -> scanstudio::ocr::Engine {
+        use scanstudio::ocr::Engine;
+        match self.engine {
+            1 => Engine::Enhanced,
+            2 => Engine::Windows(LANGS[self.lang].1),
+            3 => Engine::Combined(LANGS[self.lang].1),
+            _ => Engine::Latin,
+        }
+    }
     fn task(
         &mut self,
         status: &str,
@@ -471,8 +481,7 @@ impl App {
                 self.error = true;
                 return;
             }
-            let external = self.external_ocr;
-            let language = LANGS[self.lang].2;
+            let reader = self.reread_pdf.then(|| self.reader());
             self.task("Exportando", move |lib, root, i| {
                 let p = &lib.pages[*i];
                 if pdf {
@@ -481,11 +490,7 @@ impl App {
                     } else {
                         std::slice::from_ref(p)
                     };
-                    if external {
-                        platform::searchable_pdf(root, pages, &path, quality, replace, language)
-                    } else {
-                        files::pdf(root, pages, &path, quality, replace)
-                    }
+                    files::pdf_with_ocr(root, pages, &path, quality, replace, reader)
                 } else {
                     files::export(&path, &p.read(root)?, p, quality, replace)
                 }
@@ -954,37 +959,44 @@ impl App {
         ui.label("Reconocimiento de texto");
         select(
             ui,
-            "lang",
-            &mut self.lang,
-            LANGS.iter().enumerate().map(|(n, l)| (n, l.0.to_string())),
-        );
-        select(
-            ui,
             "engine",
             &mut self.engine,
             [
-                (0, "Windows".into()),
-                (1, "Tesseract".into()),
-                (2, "Tesseract + inglés".into()),
-                (3, "Combinado".into()),
-                (4, "PaddleOCR latino".into()),
+                (0, "PaddleOCR latino · Rust".into()),
+                (1, "Texto desvaído · dos lecturas".into()),
+                (2, "Windows".into()),
+                (3, "PaddleOCR + Windows".into()),
             ],
         );
+        if self.engine >= 2 {
+            ui.small("Idioma del paquete OCR de Windows");
+            select(
+                ui,
+                "lang",
+                &mut self.lang,
+                LANGS.iter().enumerate().map(|(n, l)| (n, l.0.to_string())),
+            );
+        } else {
+            ui.small("Reconocimiento local multilingüe con alfabeto latino.");
+        }
         ui.horizontal(|ui| {
             for (all, label) in [(false, "Leer página"), (true, "Leer lote")] {
                 if ui.button(label).clicked() {
-                    let (lang, engine) = (LANGS[self.lang], self.engine);
+                    let reader = self.reader();
                     self.task("Reconociendo texto", move |lib, root, i| {
                         for (n, p) in lib.pages.iter_mut().enumerate() {
                             if all || n == *i {
-                                let (words, names) = platform::recognize(
-                                    &p.read(root)?,
-                                    engine,
-                                    lang.1,
-                                    lang.2,
-                                    p.dpi,
-                                )
-                                .with_context(|| format!("Página {}", n + 1))?;
+                                let (words, names) = reader
+                                    .read(&p.read(root)?)
+                                    .with_context(|| format!("Página {}", n + 1))?;
+                                if words.is_empty() {
+                                    if all {
+                                        continue;
+                                    }
+                                    anyhow::bail!(
+                                        "No se detectó texto. Se conservó la lectura anterior."
+                                    );
+                                }
                                 p.text = scanstudio::ocr::text(&words);
                                 p.words = words;
                                 p.engines = names;
@@ -1034,9 +1046,9 @@ impl App {
         if button(ui, "Convertir lote…") {
             self.output(false, true)
         }
-        ui.checkbox(&mut self.external_ocr, "Releer PDF con OCRmyPDF");
-        if self.external_ocr {
-            ui.small("Requiere OCRmyPDF instalado. El PDF usará texto nuevo en el idioma elegido y omitirá las correcciones manuales.");
+        ui.checkbox(&mut self.reread_pdf, "Generar texto al crear el PDF");
+        if self.reread_pdf {
+            ui.small("Usa el motor seleccionado. El PDF recibe una lectura nueva. Las correcciones manuales quedan en la biblioteca.");
         }
         if button(ui, "PDF de la página…") {
             self.output(true, false)
@@ -1059,8 +1071,7 @@ impl App {
                 if replace && !confirm("¿Sustituir el PDF de destino?") {
                     return;
                 }
-                let external = self.external_ocr;
-                let language = LANGS[self.lang].2;
+                let reader = self.reread_pdf.then(|| self.reader());
                 self.task("Exportando serie", move |lib, root, _| {
                     ensure!(!path.starts_with(root), "Elija otra carpeta de destino");
                     let pages: Vec<_> = lib
@@ -1069,11 +1080,7 @@ impl App {
                         .filter(|p| p.field("series") == series)
                         .cloned()
                         .collect();
-                    if external {
-                        platform::searchable_pdf(root, &pages, &path, quality, replace, language)
-                    } else {
-                        files::pdf(root, &pages, &path, quality, replace)
-                    }
+                    files::pdf_with_ocr(root, &pages, &path, quality, replace, reader)
                 });
             }
         }
